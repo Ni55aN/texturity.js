@@ -1,7 +1,9 @@
 import colorModelsChunk from '../chunks/color-models';
 import grayChunk from '../chunks/gray';
+import { classifyBlendOperand } from '../../gpu-types.js';
 
 export default function (b, expression, preExpressions = '') {
+    const operand = classifyBlendOperand(b);
     return {
         vertex: `
         attribute vec2 position;
@@ -17,10 +19,10 @@ export default function (b, expression, preExpressions = '') {
         #endif
         varying mediump vec2 texcoord;
         uniform sampler2D texture1;
-        ${b instanceof WebGLTexture ?
-        'uniform sampler2D texture2'
-        : (b instanceof Array ?
-            'uniform mediump vec3 color'
+        ${operand === 'texture'
+        ? 'uniform sampler2D texture2'
+        : (operand === 'color'
+            ? 'uniform mediump vec3 color'
             : 'uniform mediump float value')};
         
         ${colorModelsChunk()}
@@ -28,10 +30,10 @@ export default function (b, expression, preExpressions = '') {
 
         void main(void) {
             vec3 a = texture2D(texture1, texcoord).rgb;
-            vec3 b = ${b instanceof WebGLTexture ?
-        'texture2D(texture2, texcoord).rgb'
-        : (b instanceof Array ?
-            'color'
+            vec3 b = ${operand === 'texture'
+        ? 'texture2D(texture2, texcoord).rgb'
+        : (operand === 'color'
+            ? 'color'
             : 'vec3(value)')};
             ${preExpressions}
             gl_FragColor = vec4(${expression}, 1.0);
