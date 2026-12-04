@@ -1,4 +1,4 @@
-export function createFullscreenPipeline(device, fragmentCode, bindingsWgsl) {
+export function createFullscreenPipeline(device, fragmentCode, bindingsWgsl, colorFormat = 'rgba8unorm') {
   const code = `
 struct Globals {
   resolution: vec2f,
@@ -29,12 +29,16 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   return device.createRenderPipeline({
     layout: 'auto',
     vertex: { module, entryPoint: 'vs_main' },
-    fragment: { module, entryPoint: 'fs_main', targets: [{ format: 'rgba8unorm' }] },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format: colorFormat }] },
     primitive: { topology: 'triangle-list' }
   });
 }
 
-export function renderToTarget(device, queue, targetView, pipeline, bindGroup, loadOp = 'load') {
+/**
+ * @param {GPUQueue} queue
+ * @param {GPUCommandBuffer[]} [deferTo] when set, batch command buffers for a later flush (A8)
+ */
+export function renderToTarget(device, queue, targetView, pipeline, bindGroup, loadOp = 'load', deferTo) {
   const encoder = device.createCommandEncoder();
   const pass = encoder.beginRenderPass({
     colorAttachments: [
@@ -50,6 +54,23 @@ export function renderToTarget(device, queue, targetView, pipeline, bindGroup, l
   pass.setBindGroup(0, bindGroup);
   pass.draw(6);
   pass.end();
-  queue.submit([encoder.finish()]);
+  const commandBuffer = encoder.finish();
+  if (deferTo) {
+    deferTo.push(commandBuffer);
+    return Promise.resolve();
+  }
+  queue.submit([commandBuffer]);
   return queue.onSubmittedWorkDone();
+}
+
+/**
+ * @param {{ wait?: boolean }} [options] wait=false: submit only (pipeline chains on one queue).
+ */
+export async function flushCommandBuffers(queue, buffers, options = {}) {
+  if (!buffers.length) return;
+  const batch = buffers.splice(0, buffers.length);
+  queue.submit(batch);
+  if (options.wait !== false) {
+    await queue.onSubmittedWorkDone();
+  }
 }

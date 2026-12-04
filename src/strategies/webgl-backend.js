@@ -521,3 +521,11 @@ export function textureToCanvas(texture, w, h) {
     canvas.drawTexture(texture, 0, 0, w, h);
     return canvas.toCanvas(w, h);
 }
+
+export async function texturesToDisplayCanvases(textures, w, h) {
+    return Promise.all(textures.map((texture) => textureToCanvas(texture, w, h)));
+}
+
+export async function waitForGpuPresentation() {
+    return undefined;
+}
