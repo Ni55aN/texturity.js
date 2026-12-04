@@ -5,9 +5,6 @@ import { createFullscreenPipeline, renderToTarget } from '../render-webgpu';
 
 let device = null;
 let queue = null;
-let surface = null;
-let surfaceW = 0;
-let surfaceH = 0;
 const textures = [];
 const pipelineCache = new Map();
 let linearSampler = null;
@@ -39,12 +36,8 @@ export function clearCache() {
   pipelineCache.clear();
 }
 
-function ensureSurface(w, h) {
-  if (surface && surfaceW === w && surfaceH === h) return;
-  if (surface) surface.destroy();
-  surfaceW = w;
-  surfaceH = h;
-  surface = device.createTexture({
+function createSurfaceTexture(w, h) {
+  return device.createTexture({
     size: [w, h],
     format: 'rgba8unorm',
     usage:
@@ -59,14 +52,8 @@ export async function shutdownWebGPU() {
   disposeTextures();
   clearCache();
   linearSampler = null;
-  if (surface) {
-    surface.destroy();
-    surface = null;
-  }
   device = null;
   queue = null;
-  surfaceW = 0;
-  surfaceH = 0;
 }
 
 export async function initWebGPU() {
@@ -87,12 +74,12 @@ function getPipeline(key, fragmentCode, bindingsWgsl) {
   return pipeline;
 }
 
-function globalsBuffer() {
+function globalsBuffer(canvas) {
   const buffer = device.createBuffer({
     size: 16,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
   });
-  queue.writeBuffer(buffer, 0, new Float32Array([surfaceW, surfaceH, 0, 0]));
+  queue.writeBuffer(buffer, 0, new Float32Array([canvas.surfaceW, canvas.surfaceH, 0, 0]));
   return buffer;
 }
 
@@ -103,9 +90,9 @@ function sampler() {
   return linearSampler;
 }
 
-function drawWithPipeline(key, fragment, bindings, extraEntries, loadOp = 'load') {
+function drawWithPipeline(canvas, key, fragment, bindings, extraEntries, loadOp = 'load') {
   const pipeline = getPipeline(key, fragment, bindings);
-  const globals = globalsBuffer();
+  const globals = globalsBuffer(canvas);
   const ephemeralBuffers = [globals];
   const entries = extraEntries.map((entry) => {
     const resource = entry.resource;
@@ -116,66 +103,162 @@ function drawWithPipeline(key, fragment, bindings, extraEntries, loadOp = 'load'
     layout: pipeline.getBindGroupLayout(0),
     entries: [{ binding: 0, resource: { buffer: globals } }, ...entries]
   });
-  return renderToTarget(device, queue, surface.createView(), pipeline, bindGroup, loadOp).then(
+  return renderToTarget(device, queue, canvas.surface.createView(), pipeline, bindGroup, loadOp).then(
     () => {
       for (const buffer of ephemeralBuffers) buffer.destroy();
     }
   );
 }
 
-function wgslExpr(expression) {
-  return expression.replace(/\ba\b/g, 'a').replace(/\+/g, '+');
+function blitRect(canvas, texture, x, y, w, h) {
+  const src = unwrap(texture);
+  const rectBuf = writeUniform(new Float32Array([x, y, w, h]));
+  return drawWithPipeline(
+    canvas,
+    'blit_rect',
+    `
+    let inside = pos.x >= rect.x && pos.x < rect.x + rect.z && pos.y >= rect.y && pos.y < rect.y + rect.w;
+    if (!inside) {
+      discard;
+    }
+    let uv = vec2f(
+      (pos.x - rect.x) / max(rect.z, 1.0),
+      1.0 - (pos.y - rect.y) / max(rect.w, 1.0)
+    );
+    let sampled = textureSample(tex, samp, clamp(uv, vec2f(0.0), vec2f(1.0)));
+    return vec4f(sampled);
+    `,
+    `
+    @group(0) @binding(1) var<uniform> rect: vec4f;
+    @group(0) @binding(2) var samp: sampler;
+    @group(0) @binding(3) var tex: texture_2d<f32>;
+    `,
+    [
+      { binding: 1, resource: { buffer: rectBuf } },
+      { binding: 2, resource: sampler() },
+      { binding: 3, resource: src.createView() }
+    ]
+  );
 }
 
 export class Canvas {
   constructor(w, h, clearColor = [0, 0, 0, 1]) {
     this.w = w;
     this.h = h;
+    this.surfaceW = w;
+    this.surfaceH = h;
+    this.surface = createSurfaceTexture(w, h);
     this.backup = null;
     this._fill = clearColor;
-    ensureSurface(w, h);
+    this._gpuQueue = Promise.resolve();
     this.clearSurface(clearColor);
   }
 
+  _ensureSurface(w, h) {
+    if (this.surfaceW === w && this.surfaceH === h) return;
+    if (this.surface) this.surface.destroy();
+    this.surfaceW = w;
+    this.surfaceH = h;
+    this.surface = createSurfaceTexture(w, h);
+  }
+
+  _copySurfaceToGpuTexture() {
+    const tex = device.createTexture({
+      size: [this.surfaceW, this.surfaceH],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    });
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToTexture(
+      { texture: this.surface },
+      { texture: tex },
+      [this.surfaceW, this.surfaceH]
+    );
+    queue.submit([encoder.finish()]);
+    return queue.onSubmittedWorkDone().then(() => wrap(tex));
+  }
+
+  async _readSurfacePixels() {
+    const bytesPerRow = Math.ceil((this.surfaceW * 4) / 256) * 256;
+    const buffer = device.createBuffer({
+      size: bytesPerRow * this.surfaceH,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+    });
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer(
+      { texture: this.surface },
+      { buffer, bytesPerRow },
+      [this.surfaceW, this.surfaceH]
+    );
+    queue.submit([encoder.finish()]);
+    await queue.onSubmittedWorkDone();
+    await buffer.mapAsync(GPUMapMode.READ);
+    const range = buffer.getMappedRange();
+    const data = new Uint8Array(range);
+    const out = new Uint8Array(this.surfaceW * this.surfaceH * 4);
+    for (let y = 0; y < this.surfaceH; y++) {
+      const srcY = this.surfaceH - 1 - y;
+      out.set(
+        data.subarray(srcY * bytesPerRow, srcY * bytesPerRow + this.surfaceW * 4),
+        y * this.surfaceW * 4
+      );
+    }
+    buffer.unmap();
+    buffer.destroy();
+    return out;
+  }
+
+  _enqueue(fn) {
+    this._gpuQueue = this._gpuQueue.then(fn).catch((err) => {
+      console.error('[texturity.js webgpu]', err);
+    });
+    return this;
+  }
+
   clearSurface(color = [0, 0, 0, 1]) {
-    drawWithPipeline(
-      'clear',
-      `return vec4f(${color[0]}, ${color[1]}, ${color[2]}, ${color[3]});`,
-      '',
-      [],
-      'clear'
+    return this._enqueue(() =>
+      drawWithPipeline(
+        this,
+        'clear',
+        `return vec4f(${color[0]}, ${color[1]}, ${color[2]}, ${color[3]});`,
+        '',
+        [],
+        'clear'
+      )
     );
   }
 
   async toCanvas(w, h) {
+    await this._gpuQueue;
     await queue.onSubmittedWorkDone();
-    const pixels = await readSurfacePixels();
+    const pixels = await this._readSurfacePixels();
     const destinationCanvas = document.createElement('canvas');
     destinationCanvas.width = w;
     destinationCanvas.height = h;
     const tmp = document.createElement('canvas');
-    tmp.width = surfaceW;
-    tmp.height = surfaceH;
-    const imageData = new ImageData(new Uint8ClampedArray(pixels), surfaceW, surfaceH);
+    tmp.width = this.surfaceW;
+    tmp.height = this.surfaceH;
+    const imageData = new ImageData(new Uint8ClampedArray(pixels), this.surfaceW, this.surfaceH);
     tmp.getContext('2d').putImageData(imageData, 0, 0);
     destinationCanvas.getContext('2d').drawImage(tmp, 0, 0, w, h);
     return destinationCanvas;
   }
 
   save() {
-    this.backup = { texture: this.toTexture(), width: surfaceW, height: surfaceH };
+    this.backup = { texture: this.toTexture(), width: this.surfaceW, height: this.surfaceH };
     return this;
   }
 
   restore() {
     if (!this.backup) throw new Error('nothing to restore');
-    ensureSurface(this.backup.width, this.backup.height);
+    this._ensureSurface(this.backup.width, this.backup.height);
     this.drawTexture(this.backup.texture, 0, 0, this.backup.width, this.backup.height);
     this.backup = null;
     return this;
   }
 
   transform(texture, tx, ty, repeat) {
+    this.clearSurface([0, 0, 0, 1]);
     const generator = new TransformGenerator(tx, ty, repeat);
     this.drawTexture(texture, generator.getRects(this.w, this.h));
     return this;
@@ -192,59 +275,55 @@ export class Canvas {
   drawSolidRect(x, y, w, h) {
     const rectBuf = writeUniform(new Float32Array([x, y, w, h]));
     const colorBuf = writeUniform(new Float32Array(this._fill));
-    drawWithPipeline(
-      'solid_rect',
-      `
-      let px = pos.xy;
-      let inside = px.x >= rect.x && px.x < rect.x + rect.z && px.y >= rect.y && px.y < rect.y + rect.w;
-      return select(vec4f(0.0), color, inside);
+    return this._enqueue(() =>
+      drawWithPipeline(
+        this,
+        'solid_rect',
+        `
+      let inside = pos.x >= rect.x && pos.x < rect.x + rect.z && pos.y >= rect.y && pos.y < rect.y + rect.w;
+      if (!inside) {
+        discard;
+      }
+      return vec4f(color);
       `,
-      `
+        `
       @group(0) @binding(1) var<uniform> rect: vec4f;
       @group(0) @binding(2) var<uniform> color: vec4f;
       `,
-      [
-        { binding: 1, resource: { buffer: rectBuf } },
-        { binding: 2, resource: { buffer: colorBuf } }
-      ]
+        [
+          { binding: 1, resource: { buffer: rectBuf } },
+          { binding: 2, resource: { buffer: colorBuf } }
+        ]
+      )
     );
-    return this;
   }
 
   drawCircle(r) {
-    drawWithPipeline(
-      'circle',
-      `
+    return this._enqueue(() =>
+      drawWithPipeline(
+        this,
+        'circle',
+        `
       let c = texcoord * 2.0 - vec2f(1.0);
       return vec4f(vec3f(select(0.0, 1.0, distance(c, vec2f(0.0)) < radius)), 1.0);
       `,
-      `@group(0) @binding(1) var<uniform> radius: f32;`,
-      [{ binding: 1, resource: { buffer: writeUniform(new Float32Array([r])) } }]
+        `@group(0) @binding(1) var<uniform> radius: f32;`,
+        [{ binding: 1, resource: { buffer: writeUniform(new Float32Array([r])) } }],
+        'clear'
+      )
     );
-    return this;
   }
 
-  async drawTexture(texture, x, y, w, h, _params, uvs) {
-    const src = unwrap(texture);
-    const blit = () =>
-      drawWithPipeline(
-        'blit',
-        `return textureSample(tex, samp, texcoord);`,
-        `
-        @group(0) @binding(1) var samp: sampler;
-        @group(0) @binding(2) var tex: texture_2d<f32>;
-        `,
-        [
-          { binding: 1, resource: sampler() },
-          { binding: 2, resource: src.createView() }
-        ]
-      );
+  drawTexture(texture, x, y, w, h, _params, uvs) {
     if (x instanceof Array) {
-      for (const _rect of x) {
-        await blit();
-      }
+      const rects = x;
+      this._enqueue(async () => {
+        for (const rect of rects) {
+          await blitRect(this, texture, rect[0], rect[1], rect[2], rect[3]);
+        }
+      });
     } else {
-      await blit();
+      this._enqueue(() => blitRect(this, texture, x, y, w, h));
     }
     return this;
   }
@@ -256,34 +335,41 @@ export class Canvas {
 
   noise() {
     const seed = Math.random();
-    drawWithPipeline(
-      'noise',
-      `
+    return this._enqueue(() =>
+      drawWithPipeline(
+        this,
+        'noise',
+        `
       let n = fract(sin(dot(texcoord * 10.0, vec2f(12.9898, 78.233) + vec2f(seed))) * 43758.5453);
       return vec4f(vec3f(n), 1.0);
       `,
-      `@group(0) @binding(1) var<uniform> seed: f32;`,
-      [{ binding: 1, resource: { buffer: writeUniform(new Float32Array([seed])) } }],
-      'clear'
+        `@group(0) @binding(1) var<uniform> seed: f32;`,
+        [{ binding: 1, resource: { buffer: writeUniform(new Float32Array([seed])) } }],
+        'clear'
+      )
     );
-    return this;
   }
 
   blur(texture, iterations) {
-    iterations = Math.min(iterations, 100);
-    const kernel = new Array(9).fill(1 / 9);
-    let current = texture;
-    for (let i = 0; i < iterations; i++) {
-      this.convolution(current, kernel);
-      if (i > 0) disposeTexture(current);
-      if (i + 1 < iterations) current = this.toTexture();
-    }
+    this._enqueue(async () => {
+      iterations = Math.min(iterations, 100);
+      const kernel = new Array(9).fill(1 / 9);
+      let current = texture;
+      for (let i = 0; i < iterations; i++) {
+        await this._convolutionPass(current, kernel, 'clear');
+        if (i > 0) disposeTexture(current);
+        if (i + 1 < iterations) {
+          current = await this._copySurfaceToGpuTexture();
+        }
+      }
+    });
     return this;
   }
 
-  convolution(texture, matrix) {
+  _convolutionPass(texture, matrix, loadOp = 'load') {
     const src = unwrap(texture);
-    drawWithPipeline(
+    return drawWithPipeline(
+      this,
       'convolution',
       `
       var sum = vec3f(0.0);
@@ -306,14 +392,17 @@ export class Canvas {
         { binding: 1, resource: sampler() },
         { binding: 2, resource: src.createView() },
         { binding: 3, resource: { buffer: writeUniform(new Float32Array(matrix)) } }
-      ]
+      ],
+      loadOp
     );
-    return this;
+  }
+
+  convolution(texture, matrix) {
+    return this._enqueue(() => this._convolutionPass(texture, matrix, 'clear'));
   }
 
   blend(texture, b, expression) {
     const src = unwrap(texture);
-    const expr = wgslExpr(expression);
     let body = 'let a = textureSample(tex1, samp, texcoord).rgb;\n';
     const entries = [
       { binding: 1, resource: sampler() },
@@ -323,26 +412,35 @@ export class Canvas {
       @group(0) @binding(1) var samp: sampler;
       @group(0) @binding(2) var tex1: texture_2d<f32>;
     `;
+    let blendKind = 'scalar';
     if (b && b.__texturityGpu) {
+      blendKind = 'texture';
       body += 'let b = textureSample(tex2, samp, texcoord).rgb;\n';
       bindings += '@group(0) @binding(3) var tex2: texture_2d<f32>;';
       entries.push({ binding: 3, resource: unwrap(b).createView() });
     } else if (b instanceof Array) {
+      blendKind = 'color';
       body += `let b = vec3f(${b[0]}, ${b[1]}, ${b[2]});\n`;
     } else {
-      body += `let b = vec3f(${b});\n`;
+      bindings += '@group(0) @binding(3) var<uniform> scalar: f32;';
+      entries.push({
+        binding: 3,
+        resource: { buffer: writeUniform(new Float32Array([Number(b)])) }
+      });
+      body += 'let b = vec3f(scalar);\n';
     }
-    body += `return vec4f(${expr}, 1.0);`;
-    drawWithPipeline(`blend_${expression}`, body, bindings, entries);
-    return this;
+    body += `return vec4f(clamp(${expression}, vec3f(0.0), vec3f(1.0)), 1.0);`;
+    const key = `blend_${blendKind}_${expression}`;
+    return this._enqueue(() => drawWithPipeline(this, key, body, bindings, entries, 'clear'));
   }
 
   normalMap(texture, scale) {
     const src = unwrap(texture);
-    drawWithPipeline(
-      'normal',
-      `
-      fn grey(c: vec3f) -> f32 { return dot(c, vec3f(0.299, 0.587, 0.114)); }
+    return this._enqueue(() =>
+      drawWithPipeline(
+        this,
+        'normal',
+        `
       let px = vec2f(1.0 / globals.resolution.x, 1.0 / globals.resolution.y);
       let c = grey(textureSample(tex, samp, texcoord).rgb);
       let cx = grey(textureSample(tex, samp, texcoord + vec2f(px.x, 0.0)).rgb);
@@ -353,30 +451,27 @@ export class Canvas {
       let len = sqrt(dx * dx + dy * dy + nz * nz);
       return vec4f(vec3f(dx / len, -dy / len, nz / len) * 0.5 + 0.5, 1.0);
       `,
-      `
+        `
+      fn grey(c: vec3f) -> f32 { return dot(c, vec3f(0.299, 0.587, 0.114)); }
       @group(0) @binding(1) var samp: sampler;
       @group(0) @binding(2) var tex: texture_2d<f32>;
       @group(0) @binding(3) var<uniform> scale: f32;
       `,
-      [
-        { binding: 1, resource: sampler() },
-        { binding: 2, resource: src.createView() },
-        { binding: 3, resource: { buffer: writeUniform(new Float32Array([scale])) } }
-      ]
+        [
+          { binding: 1, resource: sampler() },
+          { binding: 2, resource: src.createView() },
+          { binding: 3, resource: { buffer: writeUniform(new Float32Array([scale])) } }
+        ],
+        'clear'
+      )
     );
-    return this;
   }
 
   toTexture() {
-    const tex = device.createTexture({
-      size: [surfaceW, surfaceH],
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+    return this._gpuQueue.then(async () => {
+      await queue.onSubmittedWorkDone();
+      return this._copySurfaceToGpuTexture();
     });
-    const encoder = device.createCommandEncoder();
-    encoder.copyTextureToTexture({ texture: surface }, { texture: tex }, [surfaceW, surfaceH]);
-    queue.submit([encoder.finish()]);
-    return wrap(tex);
   }
 
   toSrc() {
@@ -391,28 +486,6 @@ function writeUniform(data) {
   });
   queue.writeBuffer(buffer, 0, data);
   return buffer;
-}
-
-async function readSurfacePixels() {
-  const bytesPerRow = Math.ceil((surfaceW * 4) / 256) * 256;
-  const buffer = device.createBuffer({
-    size: bytesPerRow * surfaceH,
-    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-  });
-  const encoder = device.createCommandEncoder();
-  encoder.copyTextureToBuffer({ texture: surface }, { buffer, bytesPerRow }, [surfaceW, surfaceH]);
-  queue.submit([encoder.finish()]);
-  await queue.onSubmittedWorkDone();
-  await buffer.mapAsync(GPUMapMode.READ);
-  const range = buffer.getMappedRange();
-  const data = new Uint8Array(range);
-  const out = new Uint8Array(surfaceW * surfaceH * 4);
-  for (let y = 0; y < surfaceH; y++) {
-    out.set(data.subarray(y * bytesPerRow, y * bytesPerRow + surfaceW * 4), y * surfaceW * 4);
-  }
-  buffer.unmap();
-  buffer.destroy();
-  return out;
 }
 
 export function disposeTexture(texture) {
@@ -441,8 +514,8 @@ export function createEmptyTexture(type) {
   return wrap(tex);
 }
 
-export function resize(w, h) {
-  ensureSurface(w, h);
+export function resize(_w, _h) {
+  /* each Canvas owns its render target */
 }
 
 export function createShader() {
@@ -451,6 +524,6 @@ export function createShader() {
 
 export async function textureToCanvas(texture, w, h) {
   const canvas = new Canvas(w, h);
-  await canvas.drawTexture(texture, 0, 0, w, h);
+  canvas.drawTexture(texture, 0, 0, w, h);
   return canvas.toCanvas(w, h);
 }

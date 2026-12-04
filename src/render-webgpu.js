@@ -20,7 +20,7 @@ ${bindingsWgsl}
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let texcoord = pos.xy / globals.resolution;
+  let texcoord = vec2f(pos.x / globals.resolution.x, 1.0 - pos.y / globals.resolution.y);
   ${fragmentCode}
 }
 `;
