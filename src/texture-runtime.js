@@ -26,8 +26,17 @@ export function getTextureBackend() {
 
 export class Canvas {
   constructor(w, h, clearColor) {
+    if (typeof activeBackend.acquireCanvas === 'function') {
+      return activeBackend.acquireCanvas(w, h, clearColor);
+    }
     const Impl = activeBackend.Canvas;
     return new Impl(w, h, clearColor);
+  }
+}
+
+export function releaseCanvas(canvas) {
+  if (typeof activeBackend.releaseCanvas === 'function') {
+    activeBackend.releaseCanvas(canvas);
   }
 }
 
@@ -91,6 +100,23 @@ export function createEmptyTexture(type) {
 
 export function textureToCanvas(texture, w, h) {
   return activeBackend.textureToCanvas(texture, w, h);
+}
+
+export function texturesToCanvases(textures, w, h) {
+  const batch = activeBackend.texturesToCanvases;
+  if (batch) return batch(textures, w, h);
+  return Promise.all(textures.map((texture) => activeBackend.textureToCanvas(texture, w, h)));
+}
+
+export function texturesToDisplayCanvases(textures, w, h, reuseCanvases, options) {
+  const batch = activeBackend.texturesToDisplayCanvases;
+  if (batch) return batch(textures, w, h, reuseCanvases, options);
+  return Promise.all(textures.map((texture) => activeBackend.textureToCanvas(texture, w, h)));
+}
+
+export function waitForGpuPresentation() {
+  const fn = activeBackend.waitForGpuPresentation;
+  return fn ? fn() : Promise.resolve();
 }
 
 export function createShader(vertex, fragment) {
