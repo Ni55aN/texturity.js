@@ -42,10 +42,17 @@ export function releaseCanvas(canvas) {
 
 export async function init(api = 'webgl2', params = {}) {
   if (api === 'webgpu') {
+    const webgpu = await loadWebGpuBackend();
+    if (
+      activeBackend === webgpu &&
+      typeof webgpu.getWebGPUDevice === 'function' &&
+      webgpu.getWebGPUDevice()
+    ) {
+      return activeBackend.getApi();
+    }
     if (activeBackend !== webglBackend && typeof activeBackend.shutdownWebGPU === 'function') {
       await activeBackend.shutdownWebGPU();
     }
-    const webgpu = await loadWebGpuBackend();
     await webgpu.initWebGPU();
     activeBackend = webgpu;
     return activeBackend.getApi();
@@ -82,6 +89,29 @@ export function getGL() {
   return activeBackend.getGL();
 }
 
+export function getWebGPUDevice() {
+  if (typeof activeBackend.getWebGPUDevice === 'function') {
+    return activeBackend.getWebGPUDevice();
+  }
+  return null;
+}
+
+/** @param {import('./gpu-types.js').GpuTextureHandle} texture */
+export function unwrapWebGPUTexture(texture) {
+  if (typeof activeBackend.unwrapWebGPUTexture === 'function') {
+    return activeBackend.unwrapWebGPUTexture(texture);
+  }
+  throw new Error('unwrapWebGPUTexture requires the WebGPU backend');
+}
+
+/** @param {import('./gpu-types.js').GpuTextureHandle} texture */
+export function readWebGPUTextureSize(texture) {
+  if (typeof activeBackend.readWebGPUTextureSize === 'function') {
+    return activeBackend.readWebGPUTextureSize(texture);
+  }
+  throw new Error('readWebGPUTextureSize requires the WebGPU backend');
+}
+
 export function clearCache() {
   return activeBackend.clearCache();
 }
@@ -102,10 +132,14 @@ export function textureToCanvas(texture, w, h) {
   return activeBackend.textureToCanvas(texture, w, h);
 }
 
-export function texturesToCanvases(textures, w, h) {
+export async function texturesToCanvases(textures, w, h, options) {
   const batch = activeBackend.texturesToCanvases;
-  if (batch) return batch(textures, w, h);
-  return Promise.all(textures.map((texture) => activeBackend.textureToCanvas(texture, w, h)));
+  if (batch) return batch(textures, w, h, options);
+  const out = [];
+  for (const texture of textures) {
+    out.push(await activeBackend.textureToCanvas(texture, w, h));
+  }
+  return out;
 }
 
 export function texturesToDisplayCanvases(textures, w, h, reuseCanvases, options) {

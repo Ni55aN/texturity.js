@@ -58,6 +58,23 @@ export function getApi() {
   return 'webgpu';
 }
 
+export function getWebGPUDevice() {
+  return device;
+}
+
+/** @param {import('../gpu-types.js').GpuTextureHandle} tex */
+export function unwrapWebGPUTexture(tex) {
+  return unwrap(tex);
+}
+
+/** @param {import('../gpu-types.js').GpuTextureHandle} tex */
+export function readWebGPUTextureSize(tex) {
+  if (tex && tex.__texturityGpu) {
+    return { width: tex.width, height: tex.height };
+  }
+  throw new Error('Expected WebGPU texture handle');
+}
+
 export function getGL() {
   return null;
 }
@@ -94,7 +111,9 @@ export async function shutdownWebGPU() {
 }
 
 export async function initWebGPU() {
-  await shutdownWebGPU();
+  if (device) {
+    return;
+  }
   if (!navigator.gpu) {
     throw new Error('WebGPU is not available in this browser');
   }
@@ -832,14 +851,15 @@ export async function textureToCanvas(texture, w, h) {
   return canvas;
 }
 
-export async function texturesToCanvases(textures, w, h) {
+export async function texturesToCanvases(textures, w, h, options = {}) {
+  const forceDraw = options.forceDraw === true;
   const scaled = [];
   const direct = [];
 
   textures.forEach((texture, index) => {
     const tw = texture.width;
     const th = texture.height;
-    if (tw === w && th === h) {
+    if (!forceDraw && tw === w && th === h) {
       direct.push({ index, gpu: unwrap(texture), texture });
     } else {
       scaled.push({ index, texture });
