@@ -19,5 +19,8 @@ export {
   shutdown,
   shutdownWebGPU,
   getTextureBackend,
-  useTextureBackend
+  useTextureBackend,
+  getWebGPUDevice,
+  unwrapWebGPUTexture,
+  readWebGPUTextureSize
 } from './texture-runtime.js';

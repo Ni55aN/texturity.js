@@ -465,7 +465,9 @@ export function useProgram(program) {
 
 export function clearCache() {
     if (shaderManager) {
-        shaderManager.clear()
+        shaderManager.clear();
+        programs = shaderManager.createPrecompiledShaders();
+        vertexBuffer = createBuffer();
     }
 }
 
@@ -522,8 +524,17 @@ export function textureToCanvas(texture, w, h) {
     return canvas.toCanvas(w, h);
 }
 
+/** One global GL context — parallel readbacks race and produce black/corrupt canvases. */
+export async function texturesToCanvases(textures, w, h) {
+    const out = [];
+    for (const texture of textures) {
+        out.push(textureToCanvas(texture, w, h));
+    }
+    return out;
+}
+
 export async function texturesToDisplayCanvases(textures, w, h) {
-    return Promise.all(textures.map((texture) => textureToCanvas(texture, w, h)));
+    return texturesToCanvases(textures, w, h);
 }
 
 export async function waitForGpuPresentation() {

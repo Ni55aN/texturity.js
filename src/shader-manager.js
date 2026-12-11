@@ -98,5 +98,6 @@ export default class {
         for (const shaderProgram of this.cache.values()) {
             gl.deleteProgram(shaderProgram);
         }
+        this.cache.clear();
     }
 }
