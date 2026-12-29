@@ -1,10 +1,25 @@
-export default {
-    input: 'src/index.js',
-    output: {
-        file: 'build/texturity.js',
-        format: 'iife'
+export default [
+  {
+    input: {
+      index: 'src/index.js',
+      webgpu: 'src/webgpu.js'
     },
-    sourcemap: true,
-    plugins: [],
-    name: 'Texturity'
-};
+    output: {
+      dir: 'build',
+      format: 'es',
+      sourcemap: true
+    },
+    plugins: []
+  },
+  {
+    input: 'src/browser-entry.js',
+    output: {
+      file: 'build/texturity.js',
+      format: 'iife',
+      name: 'Texturity',
+      inlineDynamicImports: true,
+      sourcemap: true
+    },
+    plugins: []
+  }
+];
