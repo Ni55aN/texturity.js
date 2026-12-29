@@ -15,6 +15,7 @@ export {
   textureToCanvas,
   texturesToCanvases,
   texturesToDisplayCanvases,
+  presentRepeatedTexture,
   waitForGpuPresentation,
   beginGpuBatch,
   flushGpuBatch,

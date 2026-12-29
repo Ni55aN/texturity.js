@@ -134,8 +134,8 @@ export function createEmptyTexture(type) {
   return activeBackend.createEmptyTexture(type);
 }
 
-export function textureToCanvas(texture, w, h) {
-  return activeBackend.textureToCanvas(texture, w, h);
+export function textureToCanvas(texture, w, h, targetCanvas) {
+  return activeBackend.textureToCanvas(texture, w, h, targetCanvas);
 }
 
 export async function texturesToCanvases(textures, w, h, options) {
@@ -152,6 +152,14 @@ export function texturesToDisplayCanvases(textures, w, h, reuseCanvases, options
   const batch = activeBackend.texturesToDisplayCanvases;
   if (batch) return batch(textures, w, h, reuseCanvases, options);
   return Promise.all(textures.map((texture) => activeBackend.textureToCanvas(texture, w, h)));
+}
+
+export function presentRepeatedTexture(texture, htmlCanvas, w, h, panX = 0, panY = 0, scale = 1) {
+  if (typeof activeBackend.presentRepeatedTexture === 'function') {
+    activeBackend.presentRepeatedTexture(texture, htmlCanvas, w, h, panX, panY, scale);
+    return true;
+  }
+  return false;
 }
 
 export function waitForGpuPresentation() {

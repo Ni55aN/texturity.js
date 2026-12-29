@@ -1,7 +1,6 @@
 import ShaderManager from '../shader-manager';
 import { FloatFrameBuffer } from '../framebuffer';
 import BrickGenerator from '../generators/brick';
-import TransformGenerator from '../generators/transform';
 import { classifyBlendOperand, isGpuTextureHandle } from '../gpu-types.js';
 
 var gl = null;
@@ -10,6 +9,7 @@ var programs = null;
 var vertexBuffer = null;
 var defaultUvBuffer = null;
 var textures = new Set();
+const emptyTextureCache = new Map();
 var format = null
 var shaderManager = null;
 let activeContextName = 'webgl';
@@ -106,11 +106,16 @@ export class Canvas {
     }
 
     transform(texture, tx, ty, repeat) {
-        var generator = new TransformGenerator(tx, ty, repeat);
-
-        var rects = generator.getRects(this.w, this.h);
-
-        this.drawTexture(texture, rects);
+        // P1.1: Single procedural repeat pass instead of (repeat + 2)^2 separate quad draws.
+        useProgram(programs.transform);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.uniform1i(getUniformLoc(programs.transform, 'tex'), 0);
+        gl.uniform3f(getUniformLoc(programs.transform, 'params'), tx, ty, repeat);
+        this.drawBuffer([-1, -1, -1, 1, 1, 1, 1, 1, 1, -1, -1, -1]);
+        useProgram(programs.simple);
         return this;
     }
 
@@ -512,6 +517,7 @@ export function initGL(contextName, params = {}) {
         event.preventDefault();
         console.warn('[texturity.js webgl] context lost');
         textures.clear();
+        emptyTextureCache.clear();
         vertexBuffer = null;
         defaultUvBuffer = null;
         programs = null;
@@ -618,6 +624,10 @@ function emptyColor(type) {
 
 export function createEmptyTexture(type) {
     const gl = initGL(activeContextName);
+    const key = type || '';
+    const cached = emptyTextureCache.get(key);
+    if (cached) return cached;
+
     const data = new Uint8Array(emptyColor(type));
     const emptyTexture = gl.createTexture();
 
@@ -626,12 +636,18 @@ export function createEmptyTexture(type) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.bindTexture(gl.TEXTURE_2D, null);
-    textures.add(emptyTexture);
+    emptyTextureCache.set(key, emptyTexture);
     return emptyTexture;
 }
 
 export function shutdown() {
     disposeTextures();
+    if (gl) {
+        for (const tex of emptyTextureCache.values()) {
+            gl.deleteTexture(tex);
+        }
+    }
+    emptyTextureCache.clear();
     clearCache();
     gl = null;
     element = null;
@@ -645,9 +661,16 @@ export async function shutdownWebGPU() {
     shutdown();
 }
 
-export function textureToCanvas(texture, w, h) {
+export function textureToCanvas(texture, w, h, targetCanvas) {
     const canvas = new Canvas(w, h);
     canvas.drawTexture(texture, 0, 0, w, h);
+    if (targetCanvas) {
+        if (targetCanvas.width !== w) targetCanvas.width = w;
+        if (targetCanvas.height !== h) targetCanvas.height = h;
+        const ctx = targetCanvas.getContext('2d');
+        if (ctx) ctx.drawImage(element, 0, 0, w, h);
+        return targetCanvas;
+    }
     return canvas.toCanvas(w, h);
 }
 

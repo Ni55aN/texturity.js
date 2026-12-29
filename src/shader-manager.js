@@ -9,6 +9,7 @@ import noise from './shaders/precompiled/noise';
 import normal from './shaders/precompiled/normal';
 import radialGradient from './shaders/precompiled/radial-gradient';
 import simple from './shaders/precompiled/simple';
+import transform from './shaders/precompiled/transform';
 
 export default class {
     constructor(gl) {
@@ -25,7 +26,8 @@ export default class {
             circle,
             image,
             noise,
-            radialGradient
+            radialGradient,
+            transform
         };
 
         Object.keys(precompiled).forEach(key => {

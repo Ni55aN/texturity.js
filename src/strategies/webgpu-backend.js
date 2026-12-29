@@ -9,6 +9,7 @@ let device = null;
 let queue = null;
 let inFlightInitPromise = null;
 const textures = new Set();
+const emptyTextureCache = new Map();
 const deviceLostListeners = new Set();
 
 const pendingGpuDestroys = [];
@@ -303,6 +304,7 @@ function resetDeviceState() {
   surfacePoolBytes = 0;
   lastPoolSizeKey = null;
   textures.clear();
+  emptyTextureCache.clear();
 }
 
 export async function shutdownWebGPU() {
@@ -310,6 +312,10 @@ export async function shutdownWebGPU() {
   flushGpuBatch();
   disposeTextures();
   flushPendingGpuDestroys();
+  for (const handle of emptyTextureCache.values()) {
+    handle.gpu?.destroy();
+  }
+  emptyTextureCache.clear();
   clearCache();
   clearSurfaceTexturePool();
   if (blurScratch) {
@@ -1129,6 +1135,10 @@ export function disposeTextures() {
 }
 
 export function createEmptyTexture(type) {
+  const key = type || '';
+  const cached = emptyTextureCache.get(key);
+  if (cached) return cached;
+
   const data =
     type === 'normal'
       ? [128, 255, 128, 255]
@@ -1144,7 +1154,9 @@ export function createEmptyTexture(type) {
       GPUTextureUsage.COPY_SRC
   });
   queue.writeTexture({ texture: tex }, new Uint8Array(data), { bytesPerRow: 4 }, [1, 1]);
-  return wrap(tex, 1, 1);
+  const handle = { __texturityGpu: true, gpu: tex, width: 1, height: 1 };
+  emptyTextureCache.set(key, handle);
+  return handle;
 }
 
 export function resize(_w, _h) {
@@ -1153,6 +1165,57 @@ export function resize(_w, _h) {
 
 export function createShader() {
   throw new Error('createShader is WebGL only');
+}
+
+/** P2.5: Native WebGPU seamless repeat/pan/zoom blit — zero CPU mapAsync. */
+export function presentRepeatedTexture(texture, htmlCanvas, viewW, viewH, panX = 0, panY = 0, scale = 1) {
+  if (!device || !queue || !texture || !htmlCanvas) return;
+  flushGpuBatch();
+  const srcGpu = unwrap(texture);
+  const w = Math.max(1, Math.round(viewW));
+  const h = Math.max(1, Math.round(viewH));
+  const display = ensureDisplayCanvas(htmlCanvas, w, h);
+  const pipeline = getPipeline(
+    'present_repeat',
+    `
+      let srcSize = params.xy;
+      let pan = params.zw;
+      let baseScale = select(globals.resolution.x / max(1.0, srcSize.x), globals.resolution.y / max(1.0, srcSize.y), globals.resolution.x > globals.resolution.y);
+      let eff = max(0.01, baseScale * scaleInfo.x);
+      let uv = vec2f(
+        (pos.x - pan.x) / (srcSize.x * eff),
+        (pos.y - pan.y) / (srcSize.y * eff)
+      );
+      return textureSample(tex, sampRepeat, fract(uv));
+    `,
+    `
+      @group(0) @binding(1) var sampRepeat: sampler;
+      @group(0) @binding(2) var tex: texture_2d<f32>;
+      @group(0) @binding(3) var<uniform> params: vec4f;
+      @group(0) @binding(4) var<uniform> scaleInfo: vec4f;
+    `,
+    display.format
+  );
+  const paramsBuf = allocUniformSlice(new Float32Array([texture.width, texture.height, panX, panY]));
+  const scaleBuf = allocUniformSlice(new Float32Array([scale, 0, 0, 0]));
+  const globals = globalsBufferForSize(w, h);
+  const bindGroup = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: globals } },
+      { binding: 1, resource: sampler() },
+      { binding: 2, resource: srcGpu.createView() },
+      { binding: 3, resource: paramsBuf },
+      { binding: 4, resource: scaleBuf }
+    ]
+  });
+  const encoder = device.createCommandEncoder();
+  encodeFullscreenPass(encoder, display.context.getCurrentTexture().createView(), pipeline, bindGroup, 'clear');
+  if (ringCursor > 0 && ringBuffer) {
+    queue.writeBuffer(ringBuffer, 0, ringStaging, 0, ringCursor);
+    ringCursor = 0;
+  }
+  queue.submit([encoder.finish()]);
 }
 
 export async function waitForGpuPresentation() {
