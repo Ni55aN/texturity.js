@@ -1,6 +1,6 @@
 {
   "name": "texturity.js",
-  "version": "0.5.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "WebGL and WebGPU based library for drawing textures",
   "main": "build/index.js",
