@@ -470,7 +470,9 @@ export class Canvas {
 export function disposeTexture(texture) {
     if (!texture) return;
     textures.delete(texture);
-    if (gl) gl.deleteTexture(texture);
+    if (gl && typeof WebGLTexture !== 'undefined' && texture instanceof WebGLTexture) {
+        gl.deleteTexture(texture);
+    }
 }
 
 export function disposeTextures() {

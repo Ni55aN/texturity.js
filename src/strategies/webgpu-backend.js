@@ -1118,7 +1118,7 @@ export class Canvas {
 export function disposeTexture(texture) {
   if (!texture) return;
   textures.delete(texture);
-  if (texture.gpu) scheduleGpuDestroy(texture.gpu);
+  if (texture.__texturityGpu && texture.gpu) scheduleGpuDestroy(texture.gpu);
 }
 
 export function disposeTextures() {
