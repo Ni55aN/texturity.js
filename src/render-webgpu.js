@@ -1,5 +1,5 @@
-export function createFullscreenPipeline(device, fragmentCode, bindingsWgsl, colorFormat = 'rgba8unorm') {
-  const code = `
+function buildFullscreenShaderCode(fragmentCode, bindingsWgsl) {
+  return `
 struct Globals {
   resolution: vec2f,
   pad: vec2f,
@@ -24,9 +24,23 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   ${fragmentCode}
 }
 `;
+}
 
+export function createFullscreenPipeline(device, fragmentCode, bindingsWgsl, colorFormat = 'rgba8unorm') {
+  const code = buildFullscreenShaderCode(fragmentCode, bindingsWgsl);
   const module = device.createShaderModule({ code });
   return device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vs_main' },
+    fragment: { module, entryPoint: 'fs_main', targets: [{ format: colorFormat }] },
+    primitive: { topology: 'triangle-list' }
+  });
+}
+
+export async function createFullscreenPipelineAsync(device, fragmentCode, bindingsWgsl, colorFormat = 'rgba8unorm') {
+  const code = buildFullscreenShaderCode(fragmentCode, bindingsWgsl);
+  const module = device.createShaderModule({ code });
+  return device.createRenderPipelineAsync({
     layout: 'auto',
     vertex: { module, entryPoint: 'vs_main' },
     fragment: { module, entryPoint: 'fs_main', targets: [{ format: colorFormat }] },
@@ -40,20 +54,7 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
  */
 export function renderToTarget(device, queue, targetView, pipeline, bindGroup, loadOp = 'load', deferTo) {
   const encoder = device.createCommandEncoder();
-  const pass = encoder.beginRenderPass({
-    colorAttachments: [
-      {
-        view: targetView,
-        loadOp,
-        storeOp: 'store',
-        clearValue: { r: 0, g: 0, b: 0, a: 1 }
-      }
-    ]
-  });
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bindGroup);
-  pass.draw(6);
-  pass.end();
+  encodeFullscreenPass(encoder, targetView, pipeline, bindGroup, loadOp);
   const commandBuffer = encoder.finish();
   if (deferTo) {
     deferTo.push(commandBuffer);
@@ -61,6 +62,23 @@ export function renderToTarget(device, queue, targetView, pipeline, bindGroup, l
   }
   queue.submit([commandBuffer]);
   return queue.onSubmittedWorkDone();
+}
+
+export function encodeFullscreenPass(encoder, targetView, pipeline, bindGroup, loadOp = 'clear', clearValue) {
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [
+      {
+        view: targetView,
+        loadOp,
+        storeOp: 'store',
+        clearValue: clearValue ?? { r: 0, g: 0, b: 0, a: 1 }
+      }
+    ]
+  });
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.draw(6);
+  pass.end();
 }
 
 /**

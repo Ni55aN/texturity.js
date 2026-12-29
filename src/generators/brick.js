@@ -13,7 +13,7 @@ export default class {
         var mw = Math.round(m * w);
         var mh = Math.round(m * h);
         
-        for (var y = 0; y < ly * 2; y++)
+        for (var y = 0; y < ly; y++)
             for (var x = 0, lx = ly / 2 + y % 2; x < lx; x++) {
                 var hd = h / ly;
                 var wd = w / ly * 2;

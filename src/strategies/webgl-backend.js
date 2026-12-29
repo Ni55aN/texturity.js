@@ -8,10 +8,48 @@ var gl = null;
 var element = null;
 var programs = null;
 var vertexBuffer = null;
-var textures = [];
+var defaultUvBuffer = null;
+var textures = new Set();
 var format = null
 var shaderManager = null;
 let activeContextName = 'webgl';
+const DEFAULT_UVS = new Float32Array([0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1]);
+let uniformLocCache = new WeakMap();
+let pingPongFbo = null;
+let pingPongTex = null;
+let pingPongW = 0;
+let pingPongH = 0;
+
+function getUniformLoc(program, name) {
+    let map = uniformLocCache.get(program);
+    if (!map) {
+        map = new Map();
+        uniformLocCache.set(program, map);
+    }
+    if (map.has(name)) return map.get(name);
+    const loc = gl.getUniformLocation(program, name);
+    map.set(name, loc);
+    return loc;
+}
+
+function ensurePingPongTarget(w, h) {
+    if (!pingPongFbo) {
+        pingPongFbo = gl.createFramebuffer();
+    }
+    if (!pingPongTex || pingPongW !== w || pingPongH !== h) {
+        if (pingPongTex) gl.deleteTexture(pingPongTex);
+        pingPongTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, pingPongTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, format, gl.UNSIGNED_BYTE, null);
+        pingPongW = w;
+        pingPongH = h;
+    }
+    return { fbo: pingPongFbo, tex: pingPongTex };
+}
 
 export class Canvas {
 
@@ -103,8 +141,28 @@ export class Canvas {
 
         var generator = new BrickGenerator(count, margin);
         var bricks = generator.getBricks(this.w, this.h);
-
-        bricks.forEach(r => this.drawRect(...r));
+        if (bricks.length > 0) {
+            // E17: Batch all brick quads into one bufferData + one drawArrays call.
+            const verts = new Float32Array(bricks.length * 12);
+            let o = 0;
+            for (let i = 0; i < bricks.length; i++) {
+                const [x, y, w, h] = bricks[i];
+                verts[o++] = x;
+                verts[o++] = y;
+                verts[o++] = x + w;
+                verts[o++] = y;
+                verts[o++] = x + w;
+                verts[o++] = y + h;
+                verts[o++] = x + w;
+                verts[o++] = y + h;
+                verts[o++] = x;
+                verts[o++] = y + h;
+                verts[o++] = x;
+                verts[o++] = y;
+            }
+            gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+            gl.drawArrays(gl.TRIANGLES, 0, bricks.length * 6);
+        }
 
         return this;
     }
@@ -125,13 +183,23 @@ export class Canvas {
             | \|3
             5  4
         */
-        uvs = uvs || [0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1];
-
+        const isDefaultUvs = !uvs;
         useProgram(programs.image);
-        var uvBuffer = gl.createBuffer();
-
-        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(uvs), gl.STATIC_DRAW);
+        var uvBuffer;
+        if (isDefaultUvs) {
+            if (!defaultUvBuffer) {
+                defaultUvBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, defaultUvBuffer);
+                gl.bufferData(gl.ARRAY_BUFFER, DEFAULT_UVS, gl.STATIC_DRAW);
+            } else {
+                gl.bindBuffer(gl.ARRAY_BUFFER, defaultUvBuffer);
+            }
+            uvBuffer = defaultUvBuffer;
+        } else {
+            uvBuffer = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(uvs), gl.STATIC_DRAW);
+        }
         gl.enableVertexAttribArray(1);
         gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
 
@@ -152,7 +220,9 @@ export class Canvas {
 
         useProgram(programs.simple);
         gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
-        gl.deleteBuffer(uvBuffer);
+        if (!isDefaultUvs) {
+            gl.deleteBuffer(uvBuffer);
+        }
 
         return this;
     }
@@ -164,16 +234,13 @@ export class Canvas {
     }
 
     fillStyle(color) {
-        var colorLoc = gl.getUniformLocation(programs.simple, 'color');
-
-        gl.uniform4fv(colorLoc, color);
-
+        gl.uniform4fv(getUniformLoc(programs.simple, 'color'), color);
         return this;
     }
 
     noise() {
         useProgram(programs.noise);
-        gl.uniform1f(gl.getUniformLocation(programs.noise, 'seed'), Math.random());
+        gl.uniform1f(getUniformLoc(programs.noise, 'seed'), Math.random());
 
         this.drawBuffer([-1, -1, -1, 1, 1, 1, 1, 1, 1, -1, -1, -1]);
 
@@ -184,15 +251,37 @@ export class Canvas {
 
     blur(texture, iterations) {
         iterations = Math.min(iterations, 100);
+        if (iterations <= 0) {
+            this.drawTexture(texture, 0, 0, this.w, this.h);
+            return this;
+        }
         var kernel = new Array(9).fill(1 / 9);
-        var currentTexture = texture;
-
-        for (var i = 0; i < iterations; i++) {
-            this.convolution(currentTexture, kernel)
-            if (i > 0)
-                disposeTexture(currentTexture)
-            if (i + 1 < iterations)
-                currentTexture = this.toTexture();
+        if (iterations === 1) {
+            this.convolution(texture, kernel);
+            return this;
+        }
+        // E16 + E18: Render intermediate passes directly to FBO without copyTexImage2D.
+        const pp = ensurePingPongTarget(element.width, element.height);
+        let src = texture;
+        for (let i = 0; i < iterations; i++) {
+            const isLast = i + 1 === iterations;
+            if (isLast) {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                this.convolution(src, kernel);
+            } else {
+                const targetTex = src === pp.tex ? this.toTexture() : pp.tex;
+                gl.bindFramebuffer(gl.FRAMEBUFFER, pp.fbo);
+                gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, targetTex, 0);
+                this.convolution(src, kernel);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                if (src !== texture && src !== pp.tex) {
+                    disposeTexture(src);
+                }
+                src = targetTex;
+            }
+        }
+        if (src !== texture && src !== pp.tex) {
+            disposeTexture(src);
         }
         return this;
     }
@@ -202,11 +291,12 @@ export class Canvas {
 
         useProgram(programs.convolution);
 
+        gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.uniform1i(gl.getUniformLocation(programs.convolution, 'texture'), texture);
-        gl.uniform1fv(gl.getUniformLocation(programs.convolution, 'matrix'),
+        gl.uniform1i(getUniformLoc(programs.convolution, 'tex'), 0);
+        gl.uniform1fv(getUniformLoc(programs.convolution, 'matrix'),
             new Float32Array(matrix));
 
         this.drawBuffer([-1, -1, -1, 1, 1, 1, 1, 1, 1, -1, -1, -1]);
@@ -338,10 +428,9 @@ export class Canvas {
 
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, format, element.width, element.height, 0, format, gl.UNSIGNED_BYTE, null);
         gl.copyTexImage2D(gl.TEXTURE_2D, 0, format, 0, 0, element.width, element.height, 0);
 
-        textures.push(texture);
+        textures.add(texture);
         return texture;
     }
 
@@ -379,15 +468,22 @@ export class Canvas {
 }
 
 export function disposeTexture(texture) {
-    var index = textures.indexOf(texture);
-
-    if (index !== -1)
-        textures.splice(index, 1);
-    gl.deleteTexture(texture);
+    if (!texture) return;
+    textures.delete(texture);
+    if (gl) gl.deleteTexture(texture);
 }
 
 export function disposeTextures() {
-    textures.forEach(disposeTexture);
+    if (gl) {
+        for (const texture of textures) {
+            gl.deleteTexture(texture);
+        }
+    }
+    textures.clear();
+}
+
+export function hasActiveResources() {
+    return textures.size > 0;
 }
 
 export function getGL() {
@@ -410,6 +506,16 @@ export function initGL(contextName, params = {}) {
     }, params);
 
     element = document.createElement('canvas');
+    element.addEventListener('webglcontextlost', (event) => {
+        event.preventDefault();
+        console.warn('[texturity.js webgl] context lost');
+        textures.clear();
+        vertexBuffer = null;
+        defaultUvBuffer = null;
+        programs = null;
+        shaderManager = null;
+        gl = null;
+    });
     gl = element.getContext(ctx, params);
     format = params.alpha ? gl.RGBA : gl.RGB;
 
@@ -434,8 +540,8 @@ export function createBuffer() {
 }
 
 export function resize(w, h) {
-    element.width = w;
-    element.height = h;
+    if (element.width !== w) element.width = w;
+    if (element.height !== h) element.height = h;
 
     gl.viewport(0, 0, w, h);
     useProgram(programs.simple);
@@ -453,18 +559,36 @@ export function loadTexture(img) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, format, format, gl.UNSIGNED_BYTE, img);
     gl.bindTexture(gl.TEXTURE_2D, null);
+    textures.add(tex);
     return tex;
 }
 
 export function useProgram(program) {
     gl.useProgram(program);
-    var resolLoc = gl.getUniformLocation(program, 'resolution');
-
-    gl.uniform2fv(resolLoc, [element.width, element.height]);
+    gl.uniform2fv(getUniformLoc(program, 'resolution'), [element.width, element.height]);
 }
 
 export function clearCache() {
-    if (shaderManager) {
+    if (shaderManager && gl) {
+        if (vertexBuffer) {
+            gl.deleteBuffer(vertexBuffer);
+            vertexBuffer = null;
+        }
+        if (defaultUvBuffer) {
+            gl.deleteBuffer(defaultUvBuffer);
+            defaultUvBuffer = null;
+        }
+        if (pingPongFbo) {
+            gl.deleteFramebuffer(pingPongFbo);
+            pingPongFbo = null;
+        }
+        if (pingPongTex) {
+            gl.deleteTexture(pingPongTex);
+            pingPongTex = null;
+            pingPongW = 0;
+            pingPongH = 0;
+        }
+        uniformLocCache = new WeakMap();
         shaderManager.clear();
         programs = shaderManager.createPrecompiledShaders();
         vertexBuffer = createBuffer();
@@ -500,7 +624,7 @@ export function createEmptyTexture(type) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.bindTexture(gl.TEXTURE_2D, null);
-    textures.push(emptyTexture);
+    textures.add(emptyTexture);
     return emptyTexture;
 }
 
@@ -511,6 +635,7 @@ export function shutdown() {
     element = null;
     programs = null;
     vertexBuffer = null;
+    defaultUvBuffer = null;
     shaderManager = null;
 }
 

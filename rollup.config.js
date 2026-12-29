@@ -1,10 +1,9 @@
 export default {
-    input: 'src/index.js',
-    output: {
-        file: 'build/texturity.js',
-        format: 'iife'
-    },
-    sourcemap: true,
-    plugins: [],
-    name: 'Texturity'
+  input: 'src/index.js',
+  output: {
+    dir: 'build',
+    format: 'es',
+    sourcemap: true
+  },
+  plugins: []
 };

@@ -124,6 +124,12 @@ export function disposeTexture(texture) {
   return activeBackend.disposeTexture(texture);
 }
 
+export function hasActiveResources() {
+  return typeof activeBackend.hasActiveResources === 'function'
+    ? activeBackend.hasActiveResources()
+    : false;
+}
+
 export function createEmptyTexture(type) {
   return activeBackend.createEmptyTexture(type);
 }
@@ -151,6 +157,43 @@ export function texturesToDisplayCanvases(textures, w, h, reuseCanvases, options
 export function waitForGpuPresentation() {
   const fn = activeBackend.waitForGpuPresentation;
   return fn ? fn() : Promise.resolve();
+}
+
+export function beginGpuBatch() {
+  if (typeof activeBackend.beginGpuBatch === 'function') {
+    activeBackend.beginGpuBatch();
+  }
+}
+
+export function flushGpuBatch() {
+  if (typeof activeBackend.flushGpuBatch === 'function') {
+    activeBackend.flushGpuBatch();
+  }
+}
+
+export function endGpuBatch() {
+  if (typeof activeBackend.endGpuBatch === 'function') {
+    activeBackend.endGpuBatch();
+  }
+}
+
+export function flushPendingGpuDestroys() {
+  if (typeof activeBackend.flushPendingGpuDestroys === 'function') {
+    activeBackend.flushPendingGpuDestroys();
+  }
+}
+
+export function unconfigureDisplayCanvas(htmlCanvas) {
+  if (typeof activeBackend.unconfigureDisplayCanvas === 'function') {
+    activeBackend.unconfigureDisplayCanvas(htmlCanvas);
+  }
+}
+
+export function onDeviceLost(listener) {
+  if (typeof activeBackend.onDeviceLost === 'function') {
+    return activeBackend.onDeviceLost(listener);
+  }
+  return () => {};
 }
 
 export function createShader(vertex, fragment) {
