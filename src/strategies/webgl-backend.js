@@ -1,7 +1,7 @@
-import ShaderManager from '../shader-manager';
-import { FloatFrameBuffer } from '../framebuffer';
-import BrickGenerator from '../generators/brick';
-import { classifyBlendOperand, isGpuTextureHandle } from '../gpu-types.js';
+import ShaderManager from '../shader-manager.js';
+import { FloatFrameBuffer } from '../framebuffer.js';
+import BrickGenerator from '../generators/brick.js';
+import { classifyBlendOperand } from '../gpu-types.js';
 
 var gl = null;
 var element = null;
@@ -10,13 +10,15 @@ var vertexBuffer = null;
 var defaultUvBuffer = null;
 var textures = new Set();
 const emptyTextureCache = new Map();
+const emptyTextureSet = new Set();
 var format = null
 var shaderManager = null;
 let activeContextName = 'webgl';
 const DEFAULT_UVS = new Float32Array([0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1]);
 let uniformLocCache = new WeakMap();
 let pingPongFbo = null;
-let pingPongTex = null;
+let pingPongTexA = null;
+let pingPongTexB = null;
 let pingPongW = 0;
 let pingPongH = 0;
 
@@ -32,23 +34,38 @@ function getUniformLoc(program, name) {
     return loc;
 }
 
-function ensurePingPongTarget(w, h) {
+function createPingPongTexture(w, h) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    return tex;
+}
+
+function resetPingPongResources() {
+    pingPongFbo = null;
+    pingPongTexA = null;
+    pingPongTexB = null;
+    pingPongW = 0;
+    pingPongH = 0;
+}
+
+function ensurePingPongTargets(w, h) {
     if (!pingPongFbo) {
         pingPongFbo = gl.createFramebuffer();
     }
-    if (!pingPongTex || pingPongW !== w || pingPongH !== h) {
-        if (pingPongTex) gl.deleteTexture(pingPongTex);
-        pingPongTex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, pingPongTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, format, gl.UNSIGNED_BYTE, null);
+    if (!pingPongTexA || !pingPongTexB || pingPongW !== w || pingPongH !== h) {
+        if (pingPongTexA) gl.deleteTexture(pingPongTexA);
+        if (pingPongTexB) gl.deleteTexture(pingPongTexB);
+        pingPongTexA = createPingPongTexture(w, h);
+        pingPongTexB = createPingPongTexture(w, h);
         pingPongW = w;
         pingPongH = h;
     }
-    return { fbo: pingPongFbo, tex: pingPongTex };
+    return { fbo: pingPongFbo, texA: pingPongTexA, texB: pingPongTexB };
 }
 
 export class Canvas {
@@ -77,6 +94,9 @@ export class Canvas {
     }
 
     save() {
+        if (this.backup?.texture) {
+            disposeTexture(this.backup.texture);
+        }
         this.backup = {
             texture: this.toTexture(),
             width: element.width,
@@ -86,15 +106,16 @@ export class Canvas {
     }
 
     restore() {
-        if (!this.backup) throw 'nothing to restore';
+        if (!this.backup) throw new Error('nothing to restore');
 
         var w = this.backup.width;
         var h = this.backup.height;
+        const prevBackup = this.backup;
+        this.backup = null;
 
         resize(w, h);
-        this.drawTexture(this.backup.texture, 0, 0, w, h);
-
-        this.backup = null;
+        this.drawTexture(prevBackup.texture, 0, 0, w, h);
+        disposeTexture(prevBackup.texture);
 
         return this;
     }
@@ -265,8 +286,8 @@ export class Canvas {
             this.convolution(texture, kernel);
             return this;
         }
-        // E16 + E18: Render intermediate passes directly to FBO without copyTexImage2D.
-        const pp = ensurePingPongTarget(element.width, element.height);
+        // Render intermediate passes directly to two reusable RGBA FBO textures without copyTexImage2D.
+        const pp = ensurePingPongTargets(element.width, element.height);
         let src = texture;
         for (let i = 0; i < iterations; i++) {
             const isLast = i + 1 === iterations;
@@ -274,18 +295,25 @@ export class Canvas {
                 gl.bindFramebuffer(gl.FRAMEBUFFER, null);
                 this.convolution(src, kernel);
             } else {
-                const targetTex = src === pp.tex ? this.toTexture() : pp.tex;
+                const targetTex = src === pp.texA ? pp.texB : pp.texA;
                 gl.bindFramebuffer(gl.FRAMEBUFFER, pp.fbo);
                 gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, targetTex, 0);
+                if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+                    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                    this.convolution(src, kernel);
+                    const fallbackTex = this.toTexture();
+                    if (src !== texture && src !== pp.texA && src !== pp.texB) {
+                        disposeTexture(src);
+                    }
+                    src = fallbackTex;
+                    continue;
+                }
                 this.convolution(src, kernel);
                 gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-                if (src !== texture && src !== pp.tex) {
-                    disposeTexture(src);
-                }
                 src = targetTex;
             }
         }
-        if (src !== texture && src !== pp.tex) {
+        if (src !== texture && src !== pp.texA && src !== pp.texB) {
             disposeTexture(src);
         }
         return this;
@@ -311,11 +339,12 @@ export class Canvas {
     }
 
     blend(texture, b, expression, preExpressions = '') {
-        var blendProgram = shaderManager.createShaderRuntime('blend', b, expression, preExpressions);
+        const blendOperand = isTexture(b) ? b : (classifyBlendOperand(b) === 'texture' ? 0 : b);
+        var blendProgram = shaderManager.createShaderRuntime('blend', blendOperand, expression, preExpressions);
 
         useProgram(blendProgram);
 
-        if (classifyBlendOperand(b) === 'texture') {
+        if (isTexture(b)) {
             var tex2 = b;
 
             gl.activeTexture(gl.TEXTURE0);
@@ -331,7 +360,7 @@ export class Canvas {
         } else {
             gl.bindTexture(gl.TEXTURE_2D, texture);
             gl.uniform1i(gl.getUniformLocation(blendProgram, 'texture1'), 0);
-            gl.uniform1f(gl.getUniformLocation(blendProgram, 'value'), b);
+            gl.uniform1f(gl.getUniformLocation(blendProgram, 'value'), Number.isFinite(Number(blendOperand)) ? Number(blendOperand) : 0);
         }
         this.drawBuffer([-1, -1, -1, 1, 1, 1, 1, 1, 1, -1, -1, -1]);
 
@@ -473,7 +502,7 @@ export class Canvas {
 }
 
 export function disposeTexture(texture) {
-    if (!texture) return;
+    if (!texture || emptyTextureSet.has(texture)) return;
     textures.delete(texture);
     if (gl && typeof WebGLTexture !== 'undefined' && texture instanceof WebGLTexture) {
         gl.deleteTexture(texture);
@@ -503,7 +532,10 @@ export function createShader(vertex, fragment) {
 
 export function initGL(contextName, params = {}) {
     const ctx = contextName === undefined ? activeContextName : contextName;
-    if (gl) return gl;
+    if (gl && activeContextName === ctx) return gl;
+    if (gl && activeContextName !== ctx) {
+        shutdown();
+    }
     activeContextName = ctx;
 
     params = Object.assign({
@@ -518,6 +550,8 @@ export function initGL(contextName, params = {}) {
         console.warn('[texturity.js webgl] context lost');
         textures.clear();
         emptyTextureCache.clear();
+        emptyTextureSet.clear();
+        resetPingPongResources();
         vertexBuffer = null;
         defaultUvBuffer = null;
         programs = null;
@@ -525,6 +559,9 @@ export function initGL(contextName, params = {}) {
         gl = null;
     });
     gl = element.getContext(ctx, params);
+    if (!gl) {
+        throw new Error(`Could not initialize ${ctx} context`);
+    }
     format = params.alpha ? gl.RGBA : gl.RGB;
 
     shaderManager = new ShaderManager(gl);
@@ -576,7 +613,7 @@ export function useProgram(program) {
     gl.uniform2fv(getUniformLoc(program, 'resolution'), [element.width, element.height]);
 }
 
-export function clearCache() {
+function destroyCacheResources() {
     if (shaderManager && gl) {
         if (vertexBuffer) {
             gl.deleteBuffer(vertexBuffer);
@@ -588,23 +625,29 @@ export function clearCache() {
         }
         if (pingPongFbo) {
             gl.deleteFramebuffer(pingPongFbo);
-            pingPongFbo = null;
         }
-        if (pingPongTex) {
-            gl.deleteTexture(pingPongTex);
-            pingPongTex = null;
-            pingPongW = 0;
-            pingPongH = 0;
+        if (pingPongTexA) {
+            gl.deleteTexture(pingPongTexA);
         }
+        if (pingPongTexB) {
+            gl.deleteTexture(pingPongTexB);
+        }
+        resetPingPongResources();
         uniformLocCache = new WeakMap();
         shaderManager.clear();
+    }
+}
+
+export function clearCache() {
+    if (shaderManager && gl) {
+        destroyCacheResources();
         programs = shaderManager.createPrecompiledShaders();
         vertexBuffer = createBuffer();
     }
 }
 
 export function isTexture(texture) {
-    return isGpuTextureHandle(texture);
+    return Boolean(gl && typeof WebGLTexture !== 'undefined' && texture instanceof WebGLTexture);
 }
 
 export function getApi() {
@@ -637,6 +680,7 @@ export function createEmptyTexture(type) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.bindTexture(gl.TEXTURE_2D, null);
     emptyTextureCache.set(key, emptyTexture);
+    emptyTextureSet.add(emptyTexture);
     return emptyTexture;
 }
 
@@ -648,7 +692,8 @@ export function shutdown() {
         }
     }
     emptyTextureCache.clear();
-    clearCache();
+    emptyTextureSet.clear();
+    destroyCacheResources();
     gl = null;
     element = null;
     programs = null;
@@ -683,8 +728,12 @@ export async function texturesToCanvases(textures, w, h) {
     return out;
 }
 
-export async function texturesToDisplayCanvases(textures, w, h) {
-    return texturesToCanvases(textures, w, h);
+export async function texturesToDisplayCanvases(textures, w, h, reuseCanvases) {
+    const out = [];
+    for (let i = 0; i < textures.length; i++) {
+        out.push(textureToCanvas(textures[i], w, h, reuseCanvases?.[i]));
+    }
+    return out;
 }
 
 export async function waitForGpuPresentation() {

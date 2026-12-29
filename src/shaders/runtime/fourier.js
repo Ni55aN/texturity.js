@@ -1,4 +1,4 @@
-import grayChunk from '../chunks/gray'
+import grayChunk from '../chunks/gray.js';
 
 export default function (w, h, inverse) {
     

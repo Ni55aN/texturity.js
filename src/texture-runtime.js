@@ -8,7 +8,10 @@ let webgpuBackendPromise = null;
 
 async function loadWebGpuBackend() {
   if (!webgpuBackendPromise) {
-    webgpuBackendPromise = import('./strategies/webgpu-backend.js');
+    webgpuBackendPromise = import('./strategies/webgpu-backend.js').catch((err) => {
+      webgpuBackendPromise = null;
+      throw err;
+    });
   }
   return webgpuBackendPromise;
 }
@@ -50,7 +53,9 @@ export async function init(api = 'webgl2', params = {}) {
     ) {
       return activeBackend.getApi();
     }
-    if (activeBackend !== webglBackend && typeof activeBackend.shutdownWebGPU === 'function') {
+    if (activeBackend === webglBackend && typeof webglBackend.shutdown === 'function') {
+      webglBackend.shutdown();
+    } else if (activeBackend !== webglBackend && typeof activeBackend.shutdownWebGPU === 'function') {
       await activeBackend.shutdownWebGPU();
     }
     await webgpu.initWebGPU();
@@ -62,10 +67,14 @@ export async function init(api = 'webgl2', params = {}) {
   }
   activeBackend = webglBackend;
   const ctx = api === 'webgl2' ? 'webgl2' : 'webgl';
-  return activeBackend.initGL(ctx, params);
+  activeBackend.initGL(ctx, params);
+  return activeBackend.getApi();
 }
 
 export function initGL(contextName, params) {
+  if (activeBackend !== webglBackend && typeof activeBackend.shutdownWebGPU === 'function') {
+    void activeBackend.shutdownWebGPU();
+  }
   activeBackend = webglBackend;
   return activeBackend.initGL(contextName, params);
 }

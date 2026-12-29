@@ -1,13 +1,13 @@
-import { isGpuTextureHandle } from '../gpu-types.js';
 import {
   createFullscreenPipeline,
   createFullscreenPipelineAsync,
   encodeFullscreenPass
-} from '../render-webgpu';
+} from '../render-webgpu.js';
 
 let device = null;
 let queue = null;
 let inFlightInitPromise = null;
+let initGeneration = 0;
 const textures = new Set();
 const emptyTextureCache = new Map();
 const deviceLostListeners = new Set();
@@ -15,12 +15,19 @@ const deviceLostListeners = new Set();
 const pendingGpuDestroys = [];
 let destroyTimer = null;
 
+function assertDevice() {
+  if (!device || !queue) {
+    throw new Error('WebGPU backend is not initialized (call init("webgpu") first)');
+  }
+}
+
 function scheduleGpuDestroy(gpuTexture) {
   if (!gpuTexture) return;
   pendingGpuDestroys.push(gpuTexture);
   if (destroyTimer !== null) return;
   destroyTimer = setTimeout(() => {
     destroyTimer = null;
+    flushGpuBatch();
     const batch = pendingGpuDestroys.splice(0, pendingGpuDestroys.length);
     for (const tex of batch) {
       tex.destroy();
@@ -28,12 +35,14 @@ function scheduleGpuDestroy(gpuTexture) {
   }, 0);
 }
 
-/** Immediately destroys any queued GPU textures (call after queue fence on cold pass). */
+/** Immediately flushes active batch and destroys any queued GPU textures. */
 export function flushPendingGpuDestroys() {
   if (destroyTimer !== null) {
     clearTimeout(destroyTimer);
     destroyTimer = null;
   }
+  if (pendingGpuDestroys.length === 0) return;
+  flushGpuBatch();
   const batch = pendingGpuDestroys.splice(0, pendingGpuDestroys.length);
   for (const tex of batch) {
     tex.destroy();
@@ -46,7 +55,10 @@ export function onDeviceLost(listener) {
 }
 
 const pipelineCache = new Map();
+const dynamicBlendKeys = [];
+const MAX_DYNAMIC_BLEND_PIPELINES = 128;
 let linearSampler = null;
+let repeatLinearSampler = null;
 
 // --- A2: Cached globals uniform buffer per resolution ---
 const globalsBySize = new Map();
@@ -81,16 +93,36 @@ function ensureRingBuffer() {
   return ringBuffer;
 }
 
-function allocUniformSlice(data) {
-  const alignedSize = Math.ceil(Math.max(16, data.byteLength) / RING_ALIGN) * RING_ALIGN;
-  if (ringCursor + alignedSize > RING_SIZE) {
+function alignedSliceSize(data) {
+  return Math.ceil(Math.max(16, data.byteLength) / RING_ALIGN) * RING_ALIGN;
+}
+
+function allocUniformSlices(dataList) {
+  let totalAligned = 0;
+  const sizes = dataList.map((data) => {
+    const sz = alignedSliceSize(data);
+    totalAligned += sz;
+    return sz;
+  });
+  if (totalAligned > RING_SIZE) {
+    throw new Error(`Uniform allocation (${totalAligned} bytes) exceeds ring buffer size (${RING_SIZE})`);
+  }
+  if (ringCursor + totalAligned > RING_SIZE) {
     flushGpuBatch();
   }
-  const offset = ringCursor;
-  const srcBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  ringStaging.set(srcBytes, offset);
-  ringCursor += alignedSize;
-  return { buffer: ensureRingBuffer(), offset, size: alignedSize };
+  const buffer = ensureRingBuffer();
+  return dataList.map((data, i) => {
+    const size = sizes[i];
+    const offset = ringCursor;
+    const srcBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    ringStaging.set(srcBytes, offset);
+    ringCursor += size;
+    return { buffer, offset, size };
+  });
+}
+
+function allocUniformSlice(data) {
+  return allocUniformSlices([data])[0];
 }
 
 // --- A1 + D13: Shared GPUCommandEncoder batching with TDR-safe pass chunking ---
@@ -117,7 +149,7 @@ export function beginGpuBatch() {
 }
 
 export function flushGpuBatch() {
-  if (ringCursor > 0 && ringBuffer) {
+  if (ringCursor > 0 && ringBuffer && queue) {
     queue.writeBuffer(ringBuffer, 0, ringStaging, 0, ringCursor);
     ringCursor = 0;
   }
@@ -125,7 +157,9 @@ export function flushGpuBatch() {
     const encoder = batchEncoder;
     batchEncoder = null;
     batchPassCount = 0;
-    queue.submit([encoder.finish()]);
+    if (queue) {
+      queue.submit([encoder.finish()]);
+    }
   }
 }
 
@@ -164,6 +198,8 @@ function createSurfaceTexture(w, h) {
 }
 
 function clearSurfaceTexturePool() {
+  if (surfaceTexturePool.size === 0) return;
+  flushGpuBatch();
   for (const list of surfaceTexturePool.values()) {
     for (const tex of list) tex.destroy();
   }
@@ -209,6 +245,9 @@ const stagingReadbackPool = [];
 const STAGING_READBACK_POOL_CAP = 12;
 
 function stagingBufferByteSize(bytesPerRow, width, height) {
+  if (width <= 0 || height <= 0) {
+    throw new Error(`Invalid texture dimensions for readback: ${width}x${height}`);
+  }
   return bytesPerRow * (height - 1) + width * 4;
 }
 
@@ -242,18 +281,18 @@ function releaseStagingReadbackBuffer(buffer) {
 }
 
 function unwrap(tex) {
-  if (tex && tex.__texturityGpu) return tex.gpu;
+  if (tex && tex.__texturityGpu && tex.gpu) return tex.gpu;
   throw new Error('Expected WebGPU texture handle');
 }
 
 function wrap(gpuTexture, width, height) {
-  const handle = { __texturityGpu: true, gpu: gpuTexture, width, height };
+  const handle = { __texturityGpu: true, gpu: gpuTexture, width, height, device };
   textures.add(handle);
   return handle;
 }
 
 export function isTexture(texture) {
-  return isGpuTextureHandle(texture);
+  return Boolean(texture && texture.__texturityGpu && texture.gpu && texture.device === device);
 }
 
 export function getApi() {
@@ -281,6 +320,7 @@ export function getGL() {
 
 export function clearCache() {
   pipelineCache.clear();
+  dynamicBlendKeys.length = 0;
 }
 
 export function hasActiveResources() {
@@ -295,7 +335,9 @@ function resetDeviceState() {
   ringBuffer = null;
   globalsBySize.clear();
   pipelineCache.clear();
+  dynamicBlendKeys.length = 0;
   linearSampler = null;
+  repeatLinearSampler = null;
   blurScratch = null;
   blurScratchW = 0;
   blurScratchH = 0;
@@ -308,7 +350,9 @@ function resetDeviceState() {
 }
 
 export async function shutdownWebGPU() {
+  initGeneration += 1;
   inFlightInitPromise = null;
+  const oldDevice = device;
   flushGpuBatch();
   disposeTextures();
   flushPendingGpuDestroys();
@@ -333,52 +377,212 @@ export async function shutdownWebGPU() {
   ringCursor = 0;
   for (const buffer of stagingReadbackPool.splice(0)) buffer.destroy();
   linearSampler = null;
+  repeatLinearSampler = null;
   device = null;
   queue = null;
+  if (oldDevice) {
+    try {
+      oldDevice.destroy();
+    } catch {
+      /* ignore if already destroyed */
+    }
+  }
 }
 
-const PREWARM_SPECS = [
-  [
-    'clear',
+// --- Single source of truth for built-in WGSL shaders (top-down texcoord; glTexcoord for GL procedural parity) ---
+const WGSL_SPECS = {
+  clear: [
     `return clearColor;`,
     `@group(0) @binding(1) var<uniform> clearColor: vec4f;`
   ],
-  [
-    'blit',
-    `return textureSample(tex, samp, vec2f(texcoord.x, 1.0 - texcoord.y));`,
+  blit: [
+    `return textureSample(tex, samp, texcoord);`,
     `@group(0) @binding(1) var samp: sampler;\n@group(0) @binding(2) var tex: texture_2d<f32>;`
   ],
-  [
-    'circle',
-    `let c = texcoord * 2.0 - vec2f(1.0);\nreturn vec4f(vec3f(select(0.0, 1.0, distance(c, vec2f(0.0)) < radius)), 1.0);`,
+  blit_rect: [
+    `
+      let u = (pos.x - rect.x) / rect.z;
+      let v = (pos.y - rect.y) / rect.w;
+      if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        discard;
+      }
+      return textureSample(tex, samp, vec2f(u, v));
+    `,
+    `
+      @group(0) @binding(1) var<uniform> rect: vec4f;
+      @group(0) @binding(2) var samp: sampler;
+      @group(0) @binding(3) var tex: texture_2d<f32>;
+    `
+  ],
+  present_fullscreen: [
+    `return textureSample(tex, samp, texcoord);`,
+    `@group(0) @binding(1) var samp: sampler;\n@group(0) @binding(2) var tex: texture_2d<f32>;`
+  ],
+  circle: [
+    `
+      let c = glTexcoord * 2.0 - vec2f(1.0);
+      return vec4f(vec3f(select(0.0, 1.0, distance(c, vec2f(0.0)) < radius)), 1.0);
+    `,
     `@group(0) @binding(1) var<uniform> radius: f32;`
   ],
-  [
-    'bricks_procedural',
-    `let ly = max(1.0, params.x);\nlet mw = params.y;\nlet mh = params.z;\nlet hd = globals.resolution.y / ly;\nlet wd = globals.resolution.x / ly * 2.0;\nlet row = floor(pos.y / hd);\nlet rowOdd = row - floor(row / 2.0) * 2.0;\nlet ox = pos.x + rowOdd * (wd * 0.5);\nlet lx = ox - floor(ox / wd) * wd;\nlet lyPos = pos.y - row * hd;\nlet insideX = lx >= mw && lx < (wd - mw);\nlet insideY = lyPos >= mh && lyPos < (hd - mh);\nreturn select(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(1.0, 1.0, 1.0, 1.0), insideX && insideY);`,
+  bricks_procedural: [
+    `
+      let ly = max(1.0, params.x);
+      let mw = params.y;
+      let mh = params.z;
+      let hd = globals.resolution.y / ly;
+      let wd = globals.resolution.x / ly * 2.0;
+      let row = floor(pos.y / hd);
+      let rowOdd = row - floor(row / 2.0) * 2.0;
+      let ox = pos.x + rowOdd * (wd * 0.5);
+      let lx = ox - floor(ox / wd) * wd;
+      let lyPos = pos.y - row * hd;
+      let insideX = lx >= mw && lx < (wd - mw);
+      let insideY = lyPos >= mh && lyPos < (hd - mh);
+      return select(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(1.0, 1.0, 1.0, 1.0), insideX && insideY);
+    `,
     `@group(0) @binding(1) var<uniform> params: vec4f;`
   ],
-  [
-    'noise',
-    `let n = fract(sin(dot(texcoord * 10.0, vec2f(12.9898, 78.233) + vec2f(seed))) * 43758.5453);\nreturn vec4f(vec3f(n), 1.0);`,
-    `@group(0) @binding(1) var<uniform> seed: f32;`
+  noise: [
+    `
+      let n = cnoise((glTexcoord * 2.0 - vec2f(1.0)) * 10.0);
+      return vec4f(vec3f(n), 1.0);
+    `,
+    `
+      @group(0) @binding(1) var<uniform> seed: f32;
+      fn mod289v4(x: vec4f) -> vec4f { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+      fn permute(x: vec4f) -> vec4f { return mod289v4(((x * 34.0) + 2.0) * x); }
+      fn taylorInvSqrt(r: vec4f) -> vec4f { return 1.79284291400159 - 0.85373472095314 * r; }
+      fn fade(t: vec2f) -> vec2f { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+      fn cnoise(P: vec2f) -> f32 {
+        var Pi = floor(P.xyxy) + vec4f(0.0, 0.0, 1.0, 1.0);
+        let Pf = fract(P.xyxy) - vec4f(0.0, 0.0, 1.0, 1.0);
+        Pi = mod289v4(Pi);
+        let ix = Pi.xzxz;
+        let iy = Pi.yyww;
+        let fx = Pf.xzxz;
+        let fy = Pf.yyww;
+        let i = permute(permute(ix) + iy);
+        var gx = fract((seed / 4.0 + 0.4) * i * (1.0 / 41.0)) * 2.0 - 1.0;
+        let gy = abs(gx) - 0.5;
+        let tx = floor(gx + 0.5);
+        gx = gx - tx;
+        var g00 = vec2f(gx.x, gy.x);
+        var g10 = vec2f(gx.y, gy.y);
+        var g01 = vec2f(gx.z, gy.z);
+        var g11 = vec2f(gx.w, gy.w);
+        let norm = taylorInvSqrt(vec4f(dot(g00, g00), dot(g01, g01), dot(g10, g10), dot(g11, g11)));
+        g00 *= norm.x;
+        g01 *= norm.y;
+        g10 *= norm.z;
+        g11 *= norm.w;
+        let n00 = dot(g00, vec2f(fx.x, fy.x));
+        let n10 = dot(g10, vec2f(fx.y, fy.y));
+        let n01 = dot(g01, vec2f(fx.z, fy.z));
+        let n11 = dot(g11, vec2f(fx.w, fy.w));
+        let fade_xy = fade(Pf.xy);
+        let n_x = mix(vec2f(n00, n01), vec2f(n10, n11), fade_xy.x);
+        let n_xy = mix(n_x.x, n_x.y, fade_xy.y);
+        return 2.3 * n_xy;
+      }
+    `
   ],
-  [
-    'normal',
-    `let px = vec2f(1.0 / globals.resolution.x, 1.0 / globals.resolution.y);\nlet c = grey(textureSample(tex, samp, texcoord).rgb);\nlet cx = grey(textureSample(tex, samp, texcoord + vec2f(px.x, 0.0)).rgb);\nlet cy = grey(textureSample(tex, samp, texcoord + vec2f(0.0, px.y)).rgb);\nvar dx = (c - cx) * scale;\nvar dy = (c - cy) * scale;\nvar nz = 1.0;\nlet len = sqrt(dx * dx + dy * dy + nz * nz);\nreturn vec4f(vec3f(dx / len, -dy / len, nz / len) * 0.5 + 0.5, 1.0);`,
-    `fn grey(c: vec3f) -> f32 { return dot(c, vec3f(0.299, 0.587, 0.114)); }\n@group(0) @binding(1) var samp: sampler;\n@group(0) @binding(2) var tex: texture_2d<f32>;\n@group(0) @binding(3) var<uniform> scale: f32;`
+  normal: [
+    `
+      let px = vec2f(1.0 / globals.resolution.x, 1.0 / globals.resolution.y);
+      let c = grey(textureSample(tex, samp, texcoord).rgb);
+      let cx = grey(textureSample(tex, samp, texcoord + vec2f(px.x, 0.0)).rgb);
+      let cy = grey(textureSample(tex, samp, texcoord - vec2f(0.0, px.y)).rgb);
+      let dx = (c - cx) * scale;
+      let dy = (c - cy) * scale;
+      let nz = 1.0;
+      let len = sqrt(dx * dx + dy * dy + nz * nz);
+      return vec4f(vec3f(dx / len, -dy / len, nz / len) * 0.5 + 0.5, 1.0);
+    `,
+    `
+      fn grey(c: vec3f) -> f32 { return dot(c, vec3f(0.299, 0.587, 0.114)); }
+      @group(0) @binding(1) var samp: sampler;
+      @group(0) @binding(2) var tex: texture_2d<f32>;
+      @group(0) @binding(3) var<uniform> scale: f32;
+    `
   ],
-  [
-    'blur_1d',
-    `let dir = params.xy;\nlet radius = i32(params.z);\nvar sum = textureSample(tex, samp, texcoord).rgb;\nvar weightSum = 1.0;\nlet maxPairs = min(radius, 24);\nfor (var i = 1; i <= maxPairs; i++) {\n  let off = dir * (f32(i) - 0.5);\n  sum += textureSample(tex, samp, texcoord + off).rgb * 2.0;\n  sum += textureSample(tex, samp, texcoord - off).rgb * 2.0;\n  weightSum += 4.0;\n}\nreturn vec4f(sum / weightSum, 1.0);`,
-    `@group(0) @binding(1) var samp: sampler;\n@group(0) @binding(2) var tex: texture_2d<f32>;\n@group(0) @binding(3) var<uniform> params: vec4f;`
+  convolution_v2: [
+    `
+      var sum = vec3f(0.0);
+      var i = 0;
+      for (var ox = -1; ox <= 1; ox++) {
+        for (var oy = -1; oy <= 1; oy++) {
+          let offset = vec2f(f32(ox), f32(oy)) / globals.resolution;
+          let row = i / 3;
+          let col = i - row * 3;
+          sum += textureSample(tex, samp, texcoord + offset).rgb * matrix[row][col];
+          i++;
+        }
+      }
+      return vec4f(sum, 1.0);
+    `,
+    `
+      @group(0) @binding(1) var samp: sampler;
+      @group(0) @binding(2) var tex: texture_2d<f32>;
+      @group(0) @binding(3) var<uniform> matrix: array<vec4f, 3>;
+    `
+  ],
+  blur_1d: [
+    `
+      let dir = params.xy;
+      let radius = i32(params.z);
+      var sum = textureSample(tex, samp, texcoord).rgb;
+      var weightSum = 1.0;
+      let maxPairs = min(radius, 12);
+      for (var i = 1; i <= maxPairs; i++) {
+        let off = dir * (f32(i) * 2.0 - 0.5);
+        sum += textureSample(tex, samp, texcoord + off).rgb * 2.0;
+        sum += textureSample(tex, samp, texcoord - off).rgb * 2.0;
+        weightSum += 4.0;
+      }
+      return vec4f(sum / weightSum, 1.0);
+    `,
+    `
+      @group(0) @binding(1) var samp: sampler;
+      @group(0) @binding(2) var tex: texture_2d<f32>;
+      @group(0) @binding(3) var<uniform> params: vec4f;
+    `
+  ],
+  transform_tiles: [
+    `
+      let rep = max(0.0, params.z);
+      let count = rep + 1.0;
+      let uv = fract((texcoord * count) - params.xy);
+      return textureSample(tex, samp, uv);
+    `,
+    `
+      @group(0) @binding(1) var<uniform> params: vec4f;
+      @group(0) @binding(2) var samp: sampler;
+      @group(0) @binding(3) var tex: texture_2d<f32>;
+    `
+  ],
+  solid_rect: [
+    `
+      let inside = pos.x >= rect.x && pos.x < rect.x + rect.z && pos.y >= rect.y && pos.y < rect.y + rect.w;
+      if (!inside) {
+        discard;
+      }
+      return vec4f(color);
+    `,
+    `
+      @group(0) @binding(1) var<uniform> rect: vec4f;
+      @group(0) @binding(2) var<uniform> color: vec4f;
+    `
   ]
-];
+};
+
+const PREWARM_KEYS = ['clear', 'blit', 'circle', 'bricks_procedural', 'noise', 'normal', 'blur_1d', 'convolution_v2'];
 
 function prewarmPipelines(targetDevice) {
   const format = navigator.gpu.getPreferredCanvasFormat();
-  const tasks = PREWARM_SPECS.map(([key, frag, bindings]) => {
+  const tasks = PREWARM_KEYS.map((key) => {
     if (pipelineCache.has(key)) return Promise.resolve();
+    const [frag, bindings] = WGSL_SPECS[key];
     return createFullscreenPipelineAsync(targetDevice, frag, bindings)
       .then((pipeline) => {
         if (device === targetDevice && !pipelineCache.has(key)) {
@@ -389,13 +593,9 @@ function prewarmPipelines(targetDevice) {
   });
   const presentKey = `present_fullscreen|${format}`;
   if (!pipelineCache.has(presentKey)) {
+    const [frag, bindings] = WGSL_SPECS.present_fullscreen;
     tasks.push(
-      createFullscreenPipelineAsync(
-        targetDevice,
-        `return textureSample(tex, samp, texcoord);`,
-        `@group(0) @binding(1) var samp: sampler;\n@group(0) @binding(2) var tex: texture_2d<f32>;`,
-        format
-      )
+      createFullscreenPipelineAsync(targetDevice, frag, bindings, format)
         .then((pipeline) => {
           if (device === targetDevice && !pipelineCache.has(presentKey)) {
             pipelineCache.set(presentKey, pipeline);
@@ -414,16 +614,27 @@ export async function initWebGPU() {
   if (inFlightInitPromise) {
     return inFlightInitPromise;
   }
+  const gen = ++initGeneration;
   inFlightInitPromise = (async () => {
     if (!navigator.gpu) {
       throw new Error('WebGPU is not available in this browser');
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('WebGPU adapter unavailable');
+    if (gen !== initGeneration) return;
     const createdDevice = await adapter.requestDevice();
+    if (gen !== initGeneration) {
+      try {
+        createdDevice.destroy();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
     createdDevice.lost.then((info) => {
       console.warn('[texturity.js webgpu] device lost:', info.reason, info.message);
       if (device === createdDevice) {
+        initGeneration += 1;
         device = null;
         queue = null;
         resetDeviceState();
@@ -445,12 +656,24 @@ export async function initWebGPU() {
   return inFlightInitPromise;
 }
 
-function getPipeline(key, fragmentCode, bindingsWgsl, colorFormat) {
+function getPipeline(key, fragmentCode, bindingsWgsl, colorFormat, isDynamicBlend = false) {
   const cacheKey = colorFormat ? `${key}|${colorFormat}` : key;
   if (pipelineCache.has(cacheKey)) return pipelineCache.get(cacheKey);
   const pipeline = createFullscreenPipeline(device, fragmentCode, bindingsWgsl, colorFormat);
+  if (isDynamicBlend) {
+    if (dynamicBlendKeys.length >= MAX_DYNAMIC_BLEND_PIPELINES) {
+      const oldest = dynamicBlendKeys.shift();
+      pipelineCache.delete(oldest);
+    }
+    dynamicBlendKeys.push(cacheKey);
+  }
   pipelineCache.set(cacheKey, pipeline);
   return pipeline;
+}
+
+function getSpecPipeline(key, colorFormat) {
+  const [frag, bindings] = WGSL_SPECS[key];
+  return getPipeline(key, frag, bindings, colorFormat);
 }
 
 function sampler() {
@@ -465,8 +688,20 @@ function sampler() {
   return linearSampler;
 }
 
-function drawToTarget(targetTex, w, h, key, fragment, bindings, extraEntries, loadOp = 'clear', clearValue) {
-  const pipeline = getPipeline(key, fragment, bindings);
+function repeatSampler() {
+  if (!repeatLinearSampler) {
+    repeatLinearSampler = device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'repeat',
+      addressModeV: 'repeat'
+    });
+  }
+  return repeatLinearSampler;
+}
+
+function drawToTarget(targetTex, w, h, key, fragment, bindings, extraEntries, loadOp = 'clear', clearValue, isDynamicBlend = false) {
+  const pipeline = getPipeline(key, fragment, bindings, undefined, isDynamicBlend);
   const globals = globalsBufferForSize(w, h);
   const bindGroup = device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
@@ -477,7 +712,23 @@ function drawToTarget(targetTex, w, h, key, fragment, bindings, extraEntries, lo
   recordBatchPass(Math.max(w, h));
 }
 
-function drawWithPipeline(canvas, key, fragment, bindings, extraEntries, loadOp = 'load') {
+function drawWithSpec(canvas, key, extraEntries, loadOp = 'load') {
+  const [frag, bindings] = WGSL_SPECS[key];
+  canvas._ensureSurfaceAllocated();
+  drawToTarget(
+    canvas.surface,
+    canvas.surfaceW,
+    canvas.surfaceH,
+    key,
+    frag,
+    bindings,
+    extraEntries,
+    loadOp,
+    toClearColorObj(canvas._clearColor)
+  );
+}
+
+function drawWithPipeline(canvas, key, fragment, bindings, extraEntries, loadOp = 'load', isDynamicBlend = false) {
   canvas._ensureSurfaceAllocated();
   drawToTarget(
     canvas.surface,
@@ -488,7 +739,8 @@ function drawWithPipeline(canvas, key, fragment, bindings, extraEntries, loadOp 
     bindings,
     extraEntries,
     loadOp,
-    toClearColorObj(canvas._clearColor)
+    toClearColorObj(canvas._clearColor),
+    isDynamicBlend
   );
 }
 
@@ -514,7 +766,9 @@ function copyMappedTextureToRgba8(data, bytesPerRow, width, height, flipY) {
 
 async function readGpuTexturesToPixels(entries) {
   if (!entries.length) return [];
+  assertDevice();
   flushGpuBatch();
+  const ownerDevice = device;
 
   const rows = entries.map(({ texture, width, height }) => {
     const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
@@ -522,7 +776,7 @@ async function readGpuTexturesToPixels(entries) {
     return { texture, width, height, bytesPerRow, buffer };
   });
 
-  const encoder = device.createCommandEncoder();
+  const encoder = ownerDevice.createCommandEncoder();
   for (const row of rows) {
     encoder.copyTextureToBuffer(
       { texture: row.texture },
@@ -530,7 +784,7 @@ async function readGpuTexturesToPixels(entries) {
       [row.width, row.height]
     );
   }
-  queue.submit([encoder.finish()]);
+  ownerDevice.queue.submit([encoder.finish()]);
 
   const pixelsList = [];
   const safeToRecycle = new Set();
@@ -544,7 +798,7 @@ async function readGpuTexturesToPixels(entries) {
     }
   } finally {
     for (const row of rows) {
-      if (safeToRecycle.has(row.buffer)) {
+      if (device === ownerDevice && safeToRecycle.has(row.buffer)) {
         releaseStagingReadbackBuffer(row.buffer);
       } else {
         row.buffer.destroy();
@@ -554,11 +808,14 @@ async function readGpuTexturesToPixels(entries) {
   return pixelsList;
 }
 
-function pixelsToCanvas(pixels, srcW, srcH, destW, destH) {
-  const destinationCanvas = document.createElement('canvas');
-  destinationCanvas.width = destW;
-  destinationCanvas.height = destH;
+function pixelsToCanvas(pixels, srcW, srcH, destW, destH, targetCanvas) {
+  const destinationCanvas = targetCanvas ?? document.createElement('canvas');
+  if (destinationCanvas.width !== destW) destinationCanvas.width = destW;
+  if (destinationCanvas.height !== destH) destinationCanvas.height = destH;
   const ctx = destinationCanvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not acquire 2D context for readback target canvas');
+  }
   const imageData = new ImageData(new Uint8ClampedArray(pixels), srcW, srcH);
   if (destW === srcW && destH === srcH) {
     ctx.putImageData(imageData, 0, 0);
@@ -591,6 +848,9 @@ function ensureDisplayCanvas(existing, w, h) {
   if (htmlCanvas.width !== w) htmlCanvas.width = w;
   if (htmlCanvas.height !== h) htmlCanvas.height = h;
   const context = cached?.context ?? htmlCanvas.getContext('webgpu');
+  if (!context) {
+    throw new Error('Could not acquire WebGPU context (canvas may already use 2d/webgl)');
+  }
   context.configure({ device, format, alphaMode: 'premultiplied' });
   configuredCanvases.set(htmlCanvas, { context, device, format, w, h });
   return { htmlCanvas, context, format, w, h };
@@ -610,15 +870,7 @@ export function unconfigureDisplayCanvas(htmlCanvas) {
 }
 
 function encodePresentBlit(encoder, targetView, srcGpuTexture, w, h, targetFormat) {
-  const pipeline = getPipeline(
-    'present_fullscreen',
-    `return textureSample(tex, samp, texcoord);`,
-    `
-      @group(0) @binding(1) var samp: sampler;
-      @group(0) @binding(2) var tex: texture_2d<f32>;
-    `,
-    targetFormat
-  );
+  const pipeline = getSpecPipeline('present_fullscreen', targetFormat);
   const globals = globalsBufferForSize(w, h);
   const bindGroup = device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
@@ -634,29 +886,19 @@ function encodePresentBlit(encoder, targetView, srcGpuTexture, w, h, targetForma
 function blitRect(canvas, texture, x, y, w, h) {
   const src = unwrap(texture);
   const rectBuf = allocUniformSlice(new Float32Array([x, y, w, h]));
-  drawWithPipeline(
+  const isFull = x === 0 && y === 0 && w === canvas.surfaceW && h === canvas.surfaceH;
+  const loadOp = canvas._needsClear || isFull ? 'clear' : 'load';
+  drawWithSpec(
     canvas,
     'blit_rect',
-    `
-      let u = (pos.x - rect.x) / rect.z;
-      let v = 1.0 - (pos.y - rect.y) / rect.w;
-      if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
-        discard;
-      }
-      return textureSample(tex, samp, vec2f(u, v));
-    `,
-    `
-      @group(0) @binding(1) var<uniform> rect: vec4f;
-      @group(0) @binding(2) var samp: sampler;
-      @group(0) @binding(3) var tex: texture_2d<f32>;
-    `,
     [
       { binding: 1, resource: rectBuf },
       { binding: 2, resource: sampler() },
       { binding: 3, resource: src.createView() }
     ],
-    x === 0 && y === 0 && w === canvas.surfaceW && h === canvas.surfaceH ? 'clear' : 'load'
+    loadOp
   );
+  canvas._needsClear = false;
 }
 
 export function acquireCanvas(w, h, clearColor = [0, 0, 0, 1]) {
@@ -683,6 +925,10 @@ export function releaseCanvas(canvas) {
 
 export class Canvas {
   constructor(w, h, clearColor = [0, 0, 0, 1]) {
+    assertDevice();
+    if (w <= 0 || h <= 0) {
+      throw new Error(`Invalid Canvas dimensions: ${w}x${h}`);
+    }
     this.w = w;
     this.h = h;
     this.surfaceW = w;
@@ -736,32 +982,34 @@ export class Canvas {
     this._clearColor = color;
     this._needsClear = false;
     const buf = allocUniformSlice(new Float32Array([color[0], color[1], color[2], color[3]]));
-    drawWithPipeline(
-      this,
-      'clear',
-      `return clearColor;`,
-      `@group(0) @binding(1) var<uniform> clearColor: vec4f;`,
-      [{ binding: 1, resource: buf }],
-      'clear'
-    );
+    drawWithSpec(this, 'clear', [{ binding: 1, resource: buf }], 'clear');
     return this;
   }
 
-  async toCanvas(w, h) {
+  async toCanvas(w, h, targetCanvas) {
     const pixels = await this._readSurfacePixels();
-    return pixelsToCanvas(pixels, this.surfaceW, this.surfaceH, w, h);
+    return pixelsToCanvas(pixels, this.surfaceW, this.surfaceH, w, h, targetCanvas);
   }
 
   save() {
-    this.backup = { texture: this._copySurfaceToGpuTexture(), width: this.surfaceW, height: this.surfaceH };
+    if (this.backup?.texture) {
+      disposeTexture(this.backup.texture);
+    }
+    this.backup = {
+      texture: this._copySurfaceToGpuTexture(),
+      width: this.surfaceW,
+      height: this.surfaceH
+    };
     return this;
   }
 
   restore() {
     if (!this.backup) throw new Error('nothing to restore');
-    this._ensureSurface(this.backup.width, this.backup.height);
-    this.drawTexture(this.backup.texture, 0, 0, this.backup.width, this.backup.height);
+    const prevBackup = this.backup;
     this.backup = null;
+    this._ensureSurface(prevBackup.width, prevBackup.height);
+    this.drawTexture(prevBackup.texture, 0, 0, prevBackup.width, prevBackup.height);
+    disposeTexture(prevBackup.texture);
     return this;
   }
 
@@ -769,31 +1017,9 @@ export class Canvas {
     this._needsClear = false;
     const src = unwrap(texture);
     const params = allocUniformSlice(new Float32Array([tx, ty, repeat, 0]));
-    drawWithPipeline(
+    drawWithSpec(
       this,
       'transform_tiles',
-      `
-      let txf = fract(params.x);
-      let tyf = fract(params.y);
-      let rep = params.z;
-      let dw = globals.resolution.x / (rep + 1.0);
-      let dh = globals.resolution.y / (rep + 1.0);
-      let fx = (pos.x / dw) - txf;
-      let fy = (pos.y / dh) - tyf;
-      let xi = i32(floor(fx));
-      let yi = i32(floor(fy));
-      if (xi < -1 || xi > i32(rep) || yi < -1 || yi > i32(rep)) {
-        discard;
-      }
-      let ux = fract(fx);
-      let uy = 1.0 - fract(fy);
-      return textureSample(tex, samp, clamp(vec2f(ux, uy), vec2f(0.0), vec2f(1.0)));
-      `,
-      `
-      @group(0) @binding(1) var<uniform> params: vec4f;
-      @group(0) @binding(2) var samp: sampler;
-      @group(0) @binding(3) var tex: texture_2d<f32>;
-      `,
       [
         { binding: 1, resource: params },
         { binding: 2, resource: sampler() },
@@ -812,48 +1038,22 @@ export class Canvas {
     const mw = Math.round(m * this.w);
     const mh = Math.round(m * this.h);
     const params = allocUniformSlice(new Float32Array([ly, mw, mh, 0]));
-    drawWithPipeline(
-      this,
-      'bricks_procedural',
-      `
-      let ly = max(1.0, params.x);
-      let mw = params.y;
-      let mh = params.z;
-      let hd = globals.resolution.y / ly;
-      let wd = globals.resolution.x / ly * 2.0;
-      let row = floor(pos.y / hd);
-      let rowOdd = row - floor(row / 2.0) * 2.0;
-      let ox = pos.x + rowOdd * (wd * 0.5);
-      let lx = ox - floor(ox / wd) * wd;
-      let lyPos = pos.y - row * hd;
-      let insideX = lx >= mw && lx < (wd - mw);
-      let insideY = lyPos >= mh && lyPos < (hd - mh);
-      return select(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(1.0, 1.0, 1.0, 1.0), insideX && insideY);
-      `,
-      `@group(0) @binding(1) var<uniform> params: vec4f;`,
-      [{ binding: 1, resource: params }],
-      'clear'
-    );
+    drawWithSpec(this, 'bricks_procedural', [{ binding: 1, resource: params }], 'clear');
     return this;
   }
 
+  drawRect(x, y, w, h) {
+    return this.drawSolidRect(x, y, w, h);
+  }
+
   drawSolidRect(x, y, w, h) {
-    const rectBuf = allocUniformSlice(new Float32Array([x, y, w, h]));
-    const colorBuf = allocUniformSlice(new Float32Array(this._fill));
-    drawWithPipeline(
+    const [rectBuf, colorBuf] = allocUniformSlices([
+      new Float32Array([x, y, w, h]),
+      new Float32Array(this._fill)
+    ]);
+    drawWithSpec(
       this,
       'solid_rect',
-      `
-      let inside = pos.x >= rect.x && pos.x < rect.x + rect.z && pos.y >= rect.y && pos.y < rect.y + rect.w;
-      if (!inside) {
-        discard;
-      }
-      return vec4f(color);
-      `,
-      `
-      @group(0) @binding(1) var<uniform> rect: vec4f;
-      @group(0) @binding(2) var<uniform> color: vec4f;
-      `,
       [
         { binding: 1, resource: rectBuf },
         { binding: 2, resource: colorBuf }
@@ -867,17 +1067,7 @@ export class Canvas {
   drawCircle(r) {
     this._needsClear = false;
     const buf = allocUniformSlice(new Float32Array([r]));
-    drawWithPipeline(
-      this,
-      'circle',
-      `
-      let c = texcoord * 2.0 - vec2f(1.0);
-      return vec4f(vec3f(select(0.0, 1.0, distance(c, vec2f(0.0)) < radius)), 1.0);
-      `,
-      `@group(0) @binding(1) var<uniform> radius: f32;`,
-      [{ binding: 1, resource: buf }],
-      'clear'
-    );
+    drawWithSpec(this, 'circle', [{ binding: 1, resource: buf }], 'clear');
     return this;
   }
 
@@ -901,17 +1091,7 @@ export class Canvas {
   noise() {
     this._needsClear = false;
     const buf = allocUniformSlice(new Float32Array([Math.random()]));
-    drawWithPipeline(
-      this,
-      'noise',
-      `
-      let n = fract(sin(dot(texcoord * 10.0, vec2f(12.9898, 78.233) + vec2f(seed))) * 43758.5453);
-      return vec4f(vec3f(n), 1.0);
-      `,
-      `@group(0) @binding(1) var<uniform> seed: f32;`,
-      [{ binding: 1, resource: buf }],
-      'clear'
-    );
+    drawWithSpec(this, 'noise', [{ binding: 1, resource: buf }], 'clear');
     return this;
   }
 
@@ -939,7 +1119,7 @@ export class Canvas {
     }
 
     // Separable 2-pass 1D blur with bilinear tap pairing: O(1) passes for any radius >= 3.
-    const radius = Math.min(24, Math.ceil(Math.sqrt(clamped * 2)));
+    const radius = Math.min(12, Math.ceil(Math.sqrt(clamped * 2) / 2));
     this._blur1DPassTo(scratch, srcGpu, 1 / this.surfaceW, 0, radius);
     this._blur1DPassTo(this.surface, scratch, 0, 1 / this.surfaceH, radius);
     return this;
@@ -947,30 +1127,14 @@ export class Canvas {
 
   _blur1DPassTo(targetTex, srcGpu, dx, dy, radius) {
     const params = allocUniformSlice(new Float32Array([dx, dy, radius, 0]));
+    const [frag, bindings] = WGSL_SPECS.blur_1d;
     drawToTarget(
       targetTex,
       this.surfaceW,
       this.surfaceH,
       'blur_1d',
-      `
-      let dir = params.xy;
-      let radius = i32(params.z);
-      var sum = textureSample(tex, samp, texcoord).rgb;
-      var weightSum = 1.0;
-      let maxPairs = min(radius, 24);
-      for (var i = 1; i <= maxPairs; i++) {
-        let off = dir * (f32(i) - 0.5);
-        sum += textureSample(tex, samp, texcoord + off).rgb * 2.0;
-        sum += textureSample(tex, samp, texcoord - off).rgb * 2.0;
-        weightSum += 4.0;
-      }
-      return vec4f(sum / weightSum, 1.0);
-      `,
-      `
-      @group(0) @binding(1) var samp: sampler;
-      @group(0) @binding(2) var tex: texture_2d<f32>;
-      @group(0) @binding(3) var<uniform> params: vec4f;
-      `,
+      frag,
+      bindings,
       [
         { binding: 1, resource: sampler() },
         { binding: 2, resource: srcGpu.createView() },
@@ -988,30 +1152,14 @@ export class Canvas {
       packed[row * 4 + col] = matrix[i];
     }
     const matBuf = allocUniformSlice(packed);
+    const [frag, bindings] = WGSL_SPECS.convolution_v2;
     drawToTarget(
       targetTex,
       this.surfaceW,
       this.surfaceH,
       'convolution_v2',
-      `
-      var sum = vec3f(0.0);
-      var i = 0;
-      for (var ox = -1; ox <= 1; ox++) {
-        for (var oy = -1; oy <= 1; oy++) {
-          let offset = vec2f(f32(ox), f32(oy)) / globals.resolution;
-          let row = i / 3;
-          let col = i - row * 3;
-          sum += textureSample(tex, samp, texcoord + offset).rgb * matrix[row][col];
-          i++;
-        }
-      }
-      return vec4f(sum, 1.0);
-      `,
-      `
-      @group(0) @binding(1) var samp: sampler;
-      @group(0) @binding(2) var tex: texture_2d<f32>;
-      @group(0) @binding(3) var<uniform> matrix: array<vec4f, 3>;
-      `,
+      frag,
+      bindings,
       [
         { binding: 1, resource: sampler() },
         { binding: 2, resource: srcGpu.createView() },
@@ -1028,7 +1176,7 @@ export class Canvas {
     return this;
   }
 
-  blend(texture, b, expression) {
+  blend(texture, b, expression, preExpressions = '') {
     this._needsClear = false;
     const src = unwrap(texture);
     let body = 'let a = textureSample(tex1, samp, texcoord).rgb;\n';
@@ -1041,7 +1189,7 @@ export class Canvas {
       @group(0) @binding(2) var tex1: texture_2d<f32>;
     `;
     let blendKind = 'scalar';
-    if (b && b.__texturityGpu) {
+    if (isTexture(b)) {
       blendKind = 'texture';
       body += 'let b = textureSample(tex2, samp, texcoord).rgb;\n';
       bindings += '@group(0) @binding(3) var tex2: texture_2d<f32>;';
@@ -1064,9 +1212,12 @@ export class Canvas {
       });
       body += 'let b = vec3f(scalar);\n';
     }
+    if (preExpressions) {
+      body += `${preExpressions}\n`;
+    }
     body += `return vec4f(clamp(${expression}, vec3f(0.0), vec3f(1.0)), 1.0);`;
-    const key = `blend_${blendKind}_${expression}`;
-    drawWithPipeline(this, key, body, bindings, entries, 'clear');
+    const key = `blend_${blendKind}_${preExpressions}_${expression}`;
+    drawWithPipeline(this, key, body, bindings, entries, 'clear', true);
     return this;
   }
 
@@ -1074,26 +1225,9 @@ export class Canvas {
     this._needsClear = false;
     const src = unwrap(texture);
     const scaleBuf = allocUniformSlice(new Float32Array([scale]));
-    drawWithPipeline(
+    drawWithSpec(
       this,
       'normal',
-      `
-      let px = vec2f(1.0 / globals.resolution.x, 1.0 / globals.resolution.y);
-      let c = grey(textureSample(tex, samp, texcoord).rgb);
-      let cx = grey(textureSample(tex, samp, texcoord + vec2f(px.x, 0.0)).rgb);
-      let cy = grey(textureSample(tex, samp, texcoord + vec2f(0.0, px.y)).rgb);
-      var dx = (c - cx) * scale;
-      var dy = (c - cy) * scale;
-      var nz = 1.0;
-      let len = sqrt(dx * dx + dy * dy + nz * nz);
-      return vec4f(vec3f(dx / len, -dy / len, nz / len) * 0.5 + 0.5, 1.0);
-      `,
-      `
-      fn grey(c: vec3f) -> f32 { return dot(c, vec3f(0.299, 0.587, 0.114)); }
-      @group(0) @binding(1) var samp: sampler;
-      @group(0) @binding(2) var tex: texture_2d<f32>;
-      @group(0) @binding(3) var<uniform> scale: f32;
-      `,
       [
         { binding: 1, resource: sampler() },
         { binding: 2, resource: src.createView() },
@@ -1104,7 +1238,7 @@ export class Canvas {
     return this;
   }
 
-  /** A3: Ownership transfer — zero copyTextureToTexture on hot path. */
+  /** Ownership transfer — zero copyTextureToTexture on hot path. */
   toTexture() {
     this._ensureSurfaceAllocated();
     if (this._needsClear) {
@@ -1122,22 +1256,27 @@ export class Canvas {
 }
 
 export function disposeTexture(texture) {
-  if (!texture) return;
+  if (!texture || texture.__cachedEmpty) return;
   textures.delete(texture);
-  if (texture.__texturityGpu && texture.gpu) scheduleGpuDestroy(texture.gpu);
+  if (texture.__texturityGpu && texture.gpu && texture.device === device) {
+    scheduleGpuDestroy(texture.gpu);
+  }
 }
 
 export function disposeTextures() {
   for (const texture of textures) {
-    if (texture && texture.gpu) scheduleGpuDestroy(texture.gpu);
+    if (texture && !texture.__cachedEmpty && texture.gpu && texture.device === device) {
+      scheduleGpuDestroy(texture.gpu);
+    }
   }
   textures.clear();
 }
 
 export function createEmptyTexture(type) {
+  assertDevice();
   const key = type || '';
   const cached = emptyTextureCache.get(key);
-  if (cached) return cached;
+  if (cached && cached.device === device) return cached;
 
   const data =
     type === 'normal'
@@ -1154,7 +1293,7 @@ export function createEmptyTexture(type) {
       GPUTextureUsage.COPY_SRC
   });
   queue.writeTexture({ texture: tex }, new Uint8Array(data), { bytesPerRow: 4 }, [1, 1]);
-  const handle = { __texturityGpu: true, gpu: tex, width: 1, height: 1 };
+  const handle = { __texturityGpu: true, __cachedEmpty: true, gpu: tex, width: 1, height: 1, device };
   emptyTextureCache.set(key, handle);
   return handle;
 }
@@ -1167,7 +1306,7 @@ export function createShader() {
   throw new Error('createShader is WebGL only');
 }
 
-/** P2.5: Native WebGPU seamless repeat/pan/zoom blit — zero CPU mapAsync. */
+/** Native WebGPU seamless repeat/pan/zoom blit — zero CPU mapAsync, repeatSampler avoids tile seam. */
 export function presentRepeatedTexture(texture, htmlCanvas, viewW, viewH, panX = 0, panY = 0, scale = 1) {
   if (!device || !queue || !texture || !htmlCanvas) return;
   flushGpuBatch();
@@ -1186,7 +1325,7 @@ export function presentRepeatedTexture(texture, htmlCanvas, viewW, viewH, panX =
         (pos.x - pan.x) / (srcSize.x * eff),
         (pos.y - pan.y) / (srcSize.y * eff)
       );
-      return textureSample(tex, sampRepeat, fract(uv));
+      return textureSample(tex, sampRepeat, uv);
     `,
     `
       @group(0) @binding(1) var sampRepeat: sampler;
@@ -1196,14 +1335,16 @@ export function presentRepeatedTexture(texture, htmlCanvas, viewW, viewH, panX =
     `,
     display.format
   );
-  const paramsBuf = allocUniformSlice(new Float32Array([texture.width, texture.height, panX, panY]));
-  const scaleBuf = allocUniformSlice(new Float32Array([scale, 0, 0, 0]));
+  const [paramsBuf, scaleBuf] = allocUniformSlices([
+    new Float32Array([texture.width, texture.height, panX, panY]),
+    new Float32Array([scale, 0, 0, 0])
+  ]);
   const globals = globalsBufferForSize(w, h);
   const bindGroup = device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
     entries: [
       { binding: 0, resource: { buffer: globals } },
-      { binding: 1, resource: sampler() },
+      { binding: 1, resource: repeatSampler() },
       { binding: 2, resource: srcGpu.createView() },
       { binding: 3, resource: paramsBuf },
       { binding: 4, resource: scaleBuf }
@@ -1225,6 +1366,7 @@ export async function waitForGpuPresentation() {
 }
 
 export async function texturesToDisplayCanvases(texturesList, w, h, reuseCanvases, options = {}) {
+  assertDevice();
   flushGpuBatch();
   const encoder = device.createCommandEncoder();
   const scratchTextures = [];
@@ -1238,11 +1380,7 @@ export async function texturesToDisplayCanvases(texturesList, w, h, reuseCanvase
     } else {
       const scaled = createSurfaceTexture(w, h);
       scratchTextures.push(scaled);
-      const pipeline = getPipeline(
-        'blit',
-        `return textureSample(tex, samp, vec2f(texcoord.x, 1.0 - texcoord.y));`,
-        `@group(0) @binding(1) var samp: sampler;\n@group(0) @binding(2) var tex: texture_2d<f32>;`
-      );
+      const pipeline = getSpecPipeline('blit');
       const bindGroup = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
@@ -1271,14 +1409,16 @@ export async function texturesToDisplayCanvases(texturesList, w, h, reuseCanvase
   return results;
 }
 
-export async function textureToCanvas(texture, w, h) {
-  const [canvas] = await texturesToCanvases([texture], w, h);
+export async function textureToCanvas(texture, w, h, targetCanvas) {
+  const [canvas] = await texturesToCanvases([texture], w, h, { targetCanvases: targetCanvas ? [targetCanvas] : undefined });
   return canvas;
 }
 
 export async function texturesToCanvases(texturesList, w, h, options = {}) {
+  assertDevice();
   flushGpuBatch();
   const forceDraw = options.forceDraw === true;
+  const targetCanvases = options.targetCanvases;
   const scaled = [];
   const direct = [];
 
@@ -1299,7 +1439,7 @@ export async function texturesToCanvases(texturesList, w, h, options = {}) {
       direct.map((row) => ({ texture: row.gpu, width: w, height: h }))
     );
     direct.forEach((row, i) => {
-      results[row.index] = pixelsToCanvas(pixelsList[i], w, h, w, h);
+      results[row.index] = pixelsToCanvas(pixelsList[i], w, h, w, h, targetCanvases?.[row.index]);
     });
   }
 
@@ -1307,7 +1447,7 @@ export async function texturesToCanvases(texturesList, w, h, options = {}) {
     const canvas = acquireCanvas(w, h);
     for (const { index, texture } of scaled) {
       canvas.drawTexture(texture, 0, 0, w, h);
-      results[index] = await canvas.toCanvas(w, h);
+      results[index] = await canvas.toCanvas(w, h, targetCanvases?.[index]);
     }
     releaseCanvas(canvas);
   }

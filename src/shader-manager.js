@@ -1,15 +1,15 @@
-import blend from './shaders/runtime/blend';
-import fourier from './shaders/runtime/fourier';
-import neighbors from './shaders/runtime/neighbors';
+import blend from './shaders/runtime/blend.js';
+import fourier from './shaders/runtime/fourier.js';
+import neighbors from './shaders/runtime/neighbors.js';
 
-import circle from './shaders/precompiled/circle';
-import convolution from './shaders/precompiled/convolution';
-import image from './shaders/precompiled/image';
-import noise from './shaders/precompiled/noise';
-import normal from './shaders/precompiled/normal';
-import radialGradient from './shaders/precompiled/radial-gradient';
-import simple from './shaders/precompiled/simple';
-import transform from './shaders/precompiled/transform';
+import circle from './shaders/precompiled/circle.js';
+import convolution from './shaders/precompiled/convolution.js';
+import image from './shaders/precompiled/image.js';
+import noise from './shaders/precompiled/noise.js';
+import normal from './shaders/precompiled/normal.js';
+import radialGradient from './shaders/precompiled/radial-gradient.js';
+import simple from './shaders/precompiled/simple.js';
+import transform from './shaders/precompiled/transform.js';
 
 export default class {
     constructor(gl) {

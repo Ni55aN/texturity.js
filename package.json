@@ -1,12 +1,19 @@
 {
   "name": "texturity.js",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
-  "description": "WebGL based library for drawing textures",
-  "main": "src/index.js",
+  "description": "WebGL and WebGPU based library for drawing textures",
+  "main": "build/index.js",
+  "exports": {
+    ".": "./build/index.js"
+  },
+  "files": [
+    "build",
+    "src"
+  ],
   "scripts": {
-    "build": "rollup -c",
-    "prepublish": "npm run build",
+    "build": "node -e \"import('node:fs').then(fs=>fs.rmSync('build',{recursive:true,force:true}))\" && rollup -c",
+    "prepublishOnly": "npm run build",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {

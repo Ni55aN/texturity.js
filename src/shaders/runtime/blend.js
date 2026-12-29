@@ -1,5 +1,5 @@
-import colorModelsChunk from '../chunks/color-models';
-import grayChunk from '../chunks/gray';
+import colorModelsChunk from '../chunks/color-models.js';
+import grayChunk from '../chunks/gray.js';
 import { classifyBlendOperand } from '../../gpu-types.js';
 
 export default function (b, expression, preExpressions = '') {
