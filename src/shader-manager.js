@@ -11,15 +11,20 @@ import radialGradient from './shaders/precompiled/radial-gradient.js';
 import simple from './shaders/precompiled/simple.js';
 import transform from './shaders/precompiled/transform.js';
 
+const RUNTIME_SHADERS = new Map([
+    ['blend', blend],
+    ['fourier', fourier],
+    ['neighbors', neighbors]
+]);
+
 export default class {
     constructor(gl) {
         this.gl = gl;
         this.cache = new Map();
-
     }
 
     createPrecompiledShaders() {
-        var precompiled = {
+        const precompiled = {
             simple,
             normal,
             convolution,
@@ -30,68 +35,63 @@ export default class {
             transform
         };
 
-        Object.keys(precompiled).forEach(key => {
-            var sources = precompiled[key];
-
-            try {
-                precompiled[key] = this.createShaderProgram(sources);
-            } catch (e) {
-                console.warn(e);
-            }
-        });
+        for (const key of Object.keys(precompiled)) {
+            precompiled[key] = this.createShaderProgram(precompiled[key]);
+        }
         return precompiled;
     }
 
     createShaderProgram(sources) {
-        const hash = `${sources.vertex}_${sources.fragment}`
+        const hash = `${sources.vertex}_${sources.fragment}`;
+        if (this.cache.has(hash)) return this.cache.get(hash);
 
-        if (this.cache.has(hash)) return this.cache.get(hash)
-
-        var gl = this.gl;
-        var vertShader = this.createShader(sources.vertex, gl.VERTEX_SHADER);
-        var fragShader = this.createShader(sources.fragment, gl.FRAGMENT_SHADER);
-        var shaderProgram = gl.createProgram();
+        const gl = this.gl;
+        const vertShader = this.createShader(sources.vertex, gl.VERTEX_SHADER);
+        let fragShader;
+        try {
+            fragShader = this.createShader(sources.fragment, gl.FRAGMENT_SHADER);
+        } catch (err) {
+            gl.deleteShader(vertShader);
+            throw err;
+        }
+        const shaderProgram = gl.createProgram();
 
         gl.attachShader(shaderProgram, vertShader);
         gl.attachShader(shaderProgram, fragShader);
         gl.linkProgram(shaderProgram);
-        gl.validateProgram(shaderProgram);
+        gl.deleteShader(vertShader);
+        gl.deleteShader(fragShader);
         if (!gl.getProgramParameter(shaderProgram, gl.LINK_STATUS)) {
-            var info = gl.getProgramInfoLog(shaderProgram);
-
-            throw new Error('Could not compile WebGL program. \n\n' + info);
+            const info = gl.getProgramInfoLog(shaderProgram);
+            gl.deleteProgram(shaderProgram);
+            throw new Error('Could not compile WebGL program.\n\n' + info);
         }
-        this.cache.set(hash, shaderProgram)
-
+        this.cache.set(hash, shaderProgram);
         return shaderProgram;
     }
 
     createShader(source, type) {
-        var gl = this.gl;
-        var shader = gl.createShader(type);
+        const gl = this.gl;
+        const shader = gl.createShader(type);
 
         gl.shaderSource(shader, source);
         gl.compileShader(shader);
-        var success = gl.getShaderParameter(shader, gl.COMPILE_STATUS);
-
-        if (!success)
-            throw `could not compile
-                    ${type === gl.VERTEX_SHADER ? 'vertex' : 'fragment'}
-                    shader: ${gl.getShaderInfoLog(shader)}\n ${source}`;
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            const info = gl.getShaderInfoLog(shader);
+            gl.deleteShader(shader);
+            throw new Error(
+                `Could not compile ${type === gl.VERTEX_SHADER ? 'vertex' : 'fragment'} shader: ${info}\n${source}`
+            );
+        }
         return shader;
     }
 
     createShaderRuntime(name, ...args) {
-        if (name === 'blend')
-            return this.createShaderProgram(blend(...args));
-
-        if (name === 'fourier')
-            return this.createShaderProgram(fourier(...args));
-
-        if (name === 'neighbors')
-            return this.createShaderProgram(neighbors(...args));
-
-        throw new Error('Shader program not registered');
+        const factory = RUNTIME_SHADERS.get(name);
+        if (!factory) {
+            throw new Error(`Shader program not registered: ${name}`);
+        }
+        return this.createShaderProgram(factory(...args));
     }
 
     clear() {

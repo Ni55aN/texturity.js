@@ -44,9 +44,12 @@ export class FloatFrameBuffer {
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
     
         var status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    
-        if (status != gl.FRAMEBUFFER_COMPLETE) 
-            alert('can not render to floating point textures');
+
+        if (status !== gl.FRAMEBUFFER_COMPLETE) {
+            gl.deleteTexture(texture);
+            gl.deleteFramebuffer(buffer);
+            throw new Error(`Cannot render to floating point textures (framebuffer status ${status})`);
+        }
         
         return { buffer, texture };
     }

@@ -1,34 +1,17 @@
+/**
+ * Backend-agnostic public entry point for texturity.js.
+ * For WebGPU-specific interop, import `{ webgpu } from 'texturity.js/webgpu'`.
+ */
 export {
   Canvas,
-  init,
-  initGL,
-  isTexture,
-  getApi,
-  getBackendKind,
-  isGpuTextureHandle,
-  classifyBlendOperand,
-  clearCache,
-  disposeTextures,
-  disposeTexture,
-  hasActiveResources,
-  createEmptyTexture,
-  textureToCanvas,
-  texturesToCanvases,
-  texturesToDisplayCanvases,
-  presentRepeatedTexture,
-  waitForGpuPresentation,
-  beginGpuBatch,
-  flushGpuBatch,
-  endGpuBatch,
-  flushPendingGpuDestroys,
-  unconfigureDisplayCanvas,
-  onDeviceLost,
   releaseCanvas,
-  shutdown,
-  shutdownWebGPU,
-  getTextureBackend,
+  runtime,
+  textures,
+  readback,
+  present,
+  registerBackendStrategy,
   useTextureBackend,
-  getWebGPUDevice,
-  unwrapWebGPUTexture,
-  readWebGPUTextureSize
-} from './texture-runtime.js';
+  getTextureBackend
+} from './runtime/texture-runtime.js';
+
+export { isGpuTextureHandle, classifyBlendOperand } from './runtime/gpu-types.js';

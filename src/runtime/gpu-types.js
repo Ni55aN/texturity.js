@@ -1,5 +1,5 @@
 /**
- * Backend-agnostic public types for texturity consumers.
+ * Backend-agnostic public types and classifiers for texturity consumers.
  */
 
 /**
@@ -26,7 +26,7 @@ export function isGpuTextureHandle(value) {
 }
 
 /**
- * Classify second operand for blend shaders (no WebGL types in public classification).
+ * Classify second operand for blend shaders without referencing backend-specific types.
  * @param {unknown} b
  * @returns {'texture' | 'color' | 'scalar'}
  */

@@ -1,5 +1,8 @@
 export default {
-  input: 'src/index.js',
+  input: {
+    index: 'src/index.js',
+    webgpu: 'src/webgpu.js'
+  },
   output: {
     dir: 'build',
     format: 'es',
